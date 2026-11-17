@@ -12,10 +12,13 @@
  *
  * Moving it works like macOS picture in picture, from the top bar only: drag
  * it, or swipe two fingers on it, in any direction, and let go; it carries on
- * with your momentum and springs to the nearest of eight spots (the corners
- * and the middle of each side). Throw it past the left or right edge and it
- * tucks away there, leaving a thin handle; click, drag or swipe the handle to
- * bring it back. It keeps where you put it, tucked or not. The movement runs
+ * with your momentum and springs to the nearest of five spots (the corners
+ * and the top middle). Throw it past the left or right
+ * edge and it tucks away there, leaving a thin handle; drag or swipe the handle
+ * to slide it along its side, and click it or pull it away to bring it back.
+ * Thrown to the top middle of a screen with a notch, it morphs into the notch
+ * and grows back out while you hover the notch or a link. It keeps where you
+ * put it, tucked or not. The movement runs
  * in Electron's main process (pip-main.js), with the trackpad's own swipe
  * events from a small native helper (pip-helper.swift). Build both:
  *   swiftc -O pip-helper.swift -o pip-helper
@@ -41,9 +44,42 @@ const SWITCH = {
   shift: 10,
   blur: 4,
   ease: "cubic-bezier(0.2, 0, 0, 1)",
-  /** Stepping through the roadmap: a longer, gentler sideways slide. */
-  sideways: { in: 420, out: 420, shift: 36, ease: "cubic-bezier(0.32, 0.72, 0, 1)" },
+  /** Stepping through the roadmap: the pages slide side by side, a page's width (plus gap px) apart. */
+  sideways: { duration: 460, gap: 24, ease: "cubic-bezier(0.32, 0.72, 0, 1)" },
 }
+/** A flick into a page's end carries on past it and eases back: peaking after this long (ms), at most this far (px). */
+const BOUNCE_TAU_MS = 80
+const BOUNCE_MAX = 40
+/** Over its last this long (ms), a flick's bounce eases to rest. */
+const BOUNCE_SETTLE_MS = 160
+/** How much the page fades when pulled as far as it goes past its end. */
+const OVERSCROLL_FADE = 0.7
+/** How long after a bounce starts the trackpad's touch-down can still turn it into a pull (ms): it arrives late. */
+const TOUCH_WAIT_MS = 60
+/**
+ * Watching agents edit: an edit heard of later than this after it was made
+ * is left alone (read back after a reload, say); one not on the page by this
+ * long after is dropped (denied, say), its tint before that (ms). The page
+ * takes this long to render a change; each word types in this fast, a block
+ * of text in this long at most, and only so many blocks type in per edit;
+ * the cursor takes this long to get to the next block.
+ */
+const EDIT_FRESH_MS = 15000
+const EDIT_KEEP_MS = 5 * 60 * 1000
+const EDIT_TINT_MS = 60000
+const EDIT_RENDER_MS = 450
+const EDIT_WORD_MS = 45
+const EDIT_TYPE_MAX_MS = 900
+const EDIT_MAX_BLOCKS = 6
+/** How long the cursor takes to glide over to the next place to type (ms). */
+const EDIT_CARET_TRAVEL_MS = 260
+/** How long the cursor stays, blinking, after an edit, for the next to glide on from (ms). */
+const EDIT_CARET_LINGER_MS = 8000
+/** How long a beam takes to go round the edge (styles.css's muta-beam-turn), and how many show at once. */
+const BEAM_TURN_MS = 2600
+const MAX_BEAMS = 4
+/** How long to wait for a new window to appear (ms): a cold start can be slow. */
+const WINDOW_WAIT_MS = 4000
 /** The top bar drags the window; its buttons still click. */
 const HANDLE = ".view-header"
 const INTERACTIVE = "a, button, input, .clickable-icon"
@@ -58,6 +94,8 @@ const GLASS = { tint: 0.3, alpha: 1, radius: 16 }
 const DRAG_THRESHOLD = 4
 /** A menu shown this soon (ms) after a press in the preview opens in the preview. */
 const MENU_PRESS_MS = 1000
+/** Docked at the notch, the top bar opens only after the cursor has been this far down (px). */
+const DOCKED_ARM = 110
 /**
  * The frame's edges grow into bars when the cursor comes this close to them
  * (px), and shrink back once it's this far: [opens, closes].
@@ -78,9 +116,6 @@ const OVERSCROLL_MAX = 90
 const OVERSCROLL_FOLLOW_MS = 28
 /** Scrolling that stops this long (ms) has ended its gesture. */
 const HELD_GAP_MS = 160
-/** A flick into the end bounces this far per px of its scroll speed, over this long (ms). */
-const BOUNCE_PER_PX = 2.2
-const BOUNCE_MS = 520
 /** The rail stays open this long after the page stops scrolling (ms). */
 const RAIL_LINGER_MS = 900
 
@@ -94,6 +129,7 @@ const DEFAULTS = {
   enabled: true,
   bounds: null,
   tucked: null,
+  notched: false,
   /**
    * Notes whose lists of links set the order the switcher steps through
    * (glob patterns, one per line, like "Roadmap/*.md"). Empty:
@@ -114,6 +150,14 @@ const DEFAULTS = {
   overscroll: true,
   /** Links to the previewed note turn yellow in Obsidian's other windows. */
   markPreviewed: true,
+  /** The key to hold while hovering a link to preview it ("meta", "alt", "ctrl", "shift"), or "none". */
+  hoverKey: "meta",
+  /** A beam runs round the window's edge while a local agent works in this vault (the agents with Muta's hooks in). */
+  agentIndicator: true,
+  /** Watching agents edit: the change typed in on the note on show. */
+  agentEditView: true,
+  /** Agents working anywhere in a project the vault links into (a git repository holding a linked folder) count too. */
+  agentLinkedProjects: false,
 }
 
 /**
@@ -152,11 +196,1057 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const remote = () => require("@electron/remote")
 const alive = (w) => !!(w && !w.isDestroyed())
 
+// ── Agents: local coding agents at work in this vault ──────────────────
+//
+// Each agent tells Muta what it's doing through its own hooks, which Muta
+// puts in when it's turned on in Settings › AI: Claude Code's, Codex's,
+// Cursor's and Antigravity's hooks run a small script, and OpenCode loads a
+// plugin. Each event goes, a JSON line, into
+// ~/.muta/events/<agent>-<date>.jsonl, but only while Muta is running (a
+// vault's mark in ~/.muta/running is fresh), so nothing piles up while it
+// isn't. Every vault reads the files, each keeping its own place in them,
+// so several vaults can watch at once and a reload picks up the sessions
+// where they are. A session is working from a prompt (or any tool call)
+// until its turn ends; its edits say which notes. It's working in this vault
+// when it runs from inside the vault or has just edited a note in it,
+// including notes the vault links to from elsewhere (a symlinked folder, as
+// the test vault's features/ is), or, with Agents in linked projects on,
+// anywhere in a project the vault links into.
+
+/** How often the events are checked anyway (ms); new ones are seen at once (a watch on the folder). */
+const AGENT_POLL_MS = 4000
+/** Folder Muta keeps its hook scripts, events and running marks in (in the home folder). */
+const MUTA_DIR = ".muta"
+/**
+ * A vault's mark in ~/.muta/running counts as Muta running for this long
+ * after it was last touched (minutes): timers in a hidden Obsidian can slow
+ * to about once a minute.
+ */
+const RUNNING_MIN = 5
+/** Event files untouched this many days are deleted. */
+const EVENT_KEEP_DAYS = 2
+/** How much of the end of an event file is read the first time (bytes). */
+const EVENT_TAIL = 2 * 1024 * 1024
+/** A session heard nothing from for this long counts as stopped (ms): a long tool run says nothing until it ends, and an interrupted Claude Code turn says nothing at all. */
+const HOOK_STALE_MS = 30 * 60 * 1000
+/** An edit this recent says which note an agent is working on (ms). */
+const AGENT_EDIT_MS = 300000
+/** How many of a session's latest edits are kept. */
+const AGENT_EDITS = 20
+/** The agents Muta can watch, in the order they're listed. */
+const AGENTS = ["claude", "codex", "opencode", "cursor", "antigravity"]
+const AGENT_NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", antigravity: "Antigravity", cursor: "Cursor" }
+/** Marks Muta's hooks in Claude Code's settings, so they can be found and taken out again. */
+const HOOK_MARK = "muta-claude-hook"
+/** Claude Code's events Muta listens for, with their matchers. A tool call keeps a long turn alive; edits say which files. */
+const CLAUDE_HOOKS = { UserPromptSubmit: null, PreToolUse: "*", PermissionRequest: "*", PostToolUse: "*", Stop: null, StopFailure: null, SessionEnd: null, Notification: "idle_prompt" }
+/** Codex's (~/.codex/hooks.json, the same shape): its patches say which files. */
+const CODEX_HOOKS = { UserPromptSubmit: null, PreToolUse: "*", PermissionRequest: "*", PostToolUse: "*", Stop: null, Interrupt: null, SessionEnd: null }
+const CODEX_HOOK_MARK = "muta-codex-hook"
+/** Cursor's hooks (~/.cursor/hooks.json). */
+const CURSOR_HOOK_EVENTS = ["beforeSubmitPrompt", "afterFileEdit", "afterShellExecution", "afterMCPExecution", "afterAgentResponse", "stop", "sessionEnd"]
+const CURSOR_HOOK_MARK = "muta-cursor-hook"
+/** Antigravity's (~/.gemini/config/hooks.json): Muta's named hook. */
+const ANTIGRAVITY_HOOK_MARK = "muta-antigravity-hook"
+/**
+ * How a hook script knows an edit is about to land (the event, then the
+ * tool), to hold it HOLD_EDIT_S (seconds) while a window watches agents
+ * edit, so the window hears of it before the page changes. Cursor's comes
+ * after; OpenCode's plugin holds its own.
+ */
+const HOOK_EDITS = {
+  claude: ['"hook_event_name" *: *"PreToolUse"', '"tool_name" *: *"(Edit|MultiEdit|Write)"'],
+  codex: ['"hook_event_name" *: *"PreToolUse"', '"tool_name" *: *"apply_patch"'],
+  antigravity: ['"hookEventName" *: *"PreToolUse"', '"name" *: *"(edit_file|write_file)"'],
+}
+const HOLD_EDIT_S = 0.25
+/** OpenCode 2's plugin, in its global plugins folder. */
+const OPENCODE_PLUGIN_MARK = "muta-opencode-plugin"
+
+/**
+ * The script agent's hooks run: it passes the event on its stdin to
+ * ~/.muta/events while Muta is running, and says nothing back (except that
+ * Cursor's beforeSubmitPrompt must always be told to go on). With each
+ * event goes the agent's process, so a session ends when it exits however
+ * it went (a crash, killed, an error with no end-of-turn hook). find rounds a
+ * mark's age up to whole minutes, so it allows one more than RUNNING_MIN:
+ * the scripts keep events at least as long as the watcher counts a mark.
+ */
+function hookScript(agent) {
+  const proceed = agent === "cursor" ? `[ "$1" = "beforeSubmitPrompt" ] && printf '{"continue":true}'\n` : ""
+  const edit = HOOK_EDITS[agent]
+  const hold = edit
+    ? `# An edit about to land, with a window watching agents edit: a moment for it to show where first.
+if [ -n "$(find "$dir/hold" -type f -mmin -${RUNNING_MIN + 1} 2>/dev/null | head -n 1)" ] &&
+  printf '%s' "$input" | grep -qE '${edit[0]}' && printf '%s' "$input" | grep -qE '${edit[1]}'; then
+  sleep ${HOLD_EDIT_S}
+fi
+`
+    : ""
+  return `#!/bin/sh
+# Muta: passes ${AGENT_NAMES[agent]}'s hook events on to the Muta Obsidian plugin while it's running.
+dir="$HOME/${MUTA_DIR}"
+input=$(cat | tr -d '\\n')
+${proceed}[ -n "$(find "$dir/running" -type f -mmin -${RUNNING_MIN + 1} 2>/dev/null | head -n 1)" ] || exit 0
+[ -n "$input" ] || exit 0
+# The agent's own process: the first above this script that isn't a shell.
+pid=$PPID
+while [ "\${pid:-0}" -gt 1 ]; do
+  case "$(ps -o comm= -p "$pid" 2>/dev/null)" in
+    sh | */sh | bash | */bash | zsh | */zsh | dash | */dash | -*) pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') ;;
+    *) break ;;
+  esac
+done
+# A tool's result: only which session and that it's done, not the result itself (a whole file, say).
+if printf '%s' "$input" | grep -qE '"hook_event_name" *: *"PostToolUse"'; then
+  field() { printf '%s' "$input" | sed -n 's/.*"'"$1"'" *: *"\\([^"]*\\)".*/\\1/p' | head -n 1; }
+  sid=$(field session_id)
+  [ -n "$sid" ] && input='{"session_id":"'"$sid"'","hook_event_name":"PostToolUse","cwd":"'"$(field cwd)"'","tool_name":"'"$(field tool_name)"'"}'
+fi
+mkdir -p "$dir/events"
+# One writer at a time, so two long events can't interleave (a lock left behind goes after half a second).
+i=0
+while ! mkdir "$dir/events/.lock" 2>/dev/null && [ $i -lt 50 ]; do
+  i=$((i + 1))
+  sleep 0.01
+done
+printf '{"at":%s000,"agent":"${agent}","pid":%s,"event":%s}\\n' "$(date +%s)" "\${pid:-0}" "$input" >> "$dir/events/${agent}-$(date +%Y-%m-%d).jsonl"
+rmdir "$dir/events/.lock" 2>/dev/null
+${hold}exit 0
+`
+}
+
+/** OpenCode 2's plugin: its turns starting and ending, its permission requests, and its edits and writes, into ~/.muta/events while Muta is running. */
+const OPENCODE_PLUGIN = `// Muta: passes OpenCode's turns and edits on to the Muta Obsidian plugin while it's running. (${OPENCODE_PLUGIN_MARK})
+import { appendFileSync, mkdirSync, readdirSync, statSync } from "fs"
+import { homedir } from "os"
+import { join } from "path"
+
+const dir = join(process.env.HOME || homedir(), "${MUTA_DIR}")
+const running = () => {
+  try {
+    const marks = join(dir, "running")
+    return readdirSync(marks).some((f) => Date.now() - statSync(join(marks, f)).mtimeMs < ${RUNNING_MIN} * 60000)
+  } catch {
+    return false
+  }
+}
+const holding = () => {
+  try {
+    const marks = join(dir, "hold")
+    return readdirSync(marks).some((f) => Date.now() - statSync(join(marks, f)).mtimeMs < ${RUNNING_MIN} * 60000)
+  } catch {
+    return false
+  }
+}
+const pad = (n) => String(n).padStart(2, "0")
+const put = (event) => {
+  if (!running()) return
+  try {
+    const d = new Date()
+    mkdirSync(join(dir, "events"), { recursive: true })
+    const file = join(dir, "events", \`opencode-\${d.getFullYear()}-\${pad(d.getMonth() + 1)}-\${pad(d.getDate())}.jsonl\`)
+    appendFileSync(file, JSON.stringify({ at: Date.now(), agent: "opencode", pid: process.pid, event }) + "\\n")
+  } catch {}
+}
+
+export default {
+  id: "muta",
+  async setup(ctx) {
+    const home = ctx.location && ctx.location.directory
+    // Each session's own folder, from its events that say where they are.
+    const dirs = new Map()
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        for await (const e of ctx.event.subscribe({ signal: controller.signal })) {
+          const data = e.data || {}
+          const sessionID = data.sessionID || (e.durable && e.durable.aggregateID)
+          const where = (e.location && e.location.directory) || (data.location && data.location.directory)
+          if (sessionID && where) dirs.set(sessionID, where)
+          if (!/^(session\\.(execution\\.|deleted)|permission\\.(asked|replied))/.test(e.type)) continue
+          put({ type: e.type, sessionID, directory: dirs.get(sessionID) || home })
+        }
+      } catch {}
+    })()
+    await ctx.tool.hook("execute.before", async (e) => {
+      const edit = /^(edit|write)$/.test(e.tool)
+      put({ type: "tool", tool: e.tool, sessionID: e.sessionID, directory: dirs.get(e.sessionID) || home, input: edit ? e.input : undefined })
+      // An edit, with a window watching agents edit: a moment for it to show where first.
+      if (edit && holding()) await new Promise((r) => setTimeout(r, ${HOLD_EDIT_S * 1000}))
+    })
+    return () => controller.abort()
+  },
+}
+`
+
+/** The session an agent's event is about. */
+function sessionId(kind, e) {
+  const id = kind === "cursor" ? e.conversation_id : kind === "opencode" ? e.sessionID : kind === "antigravity" ? e.conversationId : e.session_id
+  return typeof id === "string" && id ? id : null
+}
+
+/** The edits in a Codex patch (apply_patch's text): each file it adds or updates, with its added lines (text) and removed ones (old). */
+function patchEdits(patch) {
+  const out = []
+  const re = /\*\*\* (?:Update|Add) File: ([^\n]+)\n([\s\S]*?)(?=\n\*\*\* |$)/g
+  let m
+  while ((m = re.exec(String(patch || "")))) {
+    const lines = m[2].split("\n")
+    const added = lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1))
+    const removed = lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).map((l) => l.slice(1))
+    out.push({ path: m[1].trim(), text: added.join("\n"), old: removed.join("\n") })
+  }
+  return out
+}
+
+/**
+ * What one of each agent's events says: { cwd, turn, waiting, edits }. turn
+ * is "start" (a prompt, or a tool call: still at work), "end" (the turn's
+ * over), "over" (the session is) or null; waiting, that it's waiting on you
+ * to allow something (Claude Code's, Codex's and OpenCode's permission
+ * requests; the next tool, prompt or reply ends it); edits are
+ * [{ path, text, old, after }]: the file, its new text, the text it
+ * replaces (none for a whole file written), and after: the event comes once
+ * the file has changed (Cursor's), not just before.
+ */
+const AGENT_EVENTS = {
+  claude(e) {
+    const event = e.hook_event_name
+    const input = e.tool_input || {}
+    const edit = event === "PreToolUse" && /^(Edit|MultiEdit|Write)$/.test(e.tool_name || "")
+    return {
+      cwd: e.cwd,
+      waiting: event === "PermissionRequest",
+      turn:
+        event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolUse" || event === "PermissionRequest"
+          ? "start"
+          : event === "Stop" || event === "StopFailure" || (event === "Notification" && e.notification_type === "idle_prompt")
+            ? "end"
+            : event === "SessionEnd"
+              ? "over"
+              : null,
+      edits: edit
+        ? [
+            {
+              path: input.file_path,
+              text: input.new_string || (input.edits || []).map((x) => x.new_string || "").join("\n") || input.content || "",
+              old: input.old_string || (input.edits || []).map((x) => x.old_string || "").join("\n"),
+            },
+          ]
+        : [],
+    }
+  },
+  codex(e) {
+    const event = e.hook_event_name
+    return {
+      cwd: e.cwd,
+      waiting: event === "PermissionRequest",
+      turn:
+        event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolUse" || event === "PermissionRequest"
+          ? "start"
+          : event === "Stop" || event === "Interrupt"
+            ? "end"
+            : event === "SessionEnd"
+              ? "over"
+              : null,
+      edits:
+        event === "PreToolUse" && e.tool_name === "apply_patch"
+          ? patchEdits(e.tool_input && e.tool_input.command).map((x) => ({ ...x, path: require("path").resolve(e.cwd || "/", x.path) }))
+          : [],
+    }
+  },
+  opencode(e) {
+    const path = require("path")
+    const input = e.input || {}
+    const file = input.path && (path.isAbsolute(input.path) ? input.path : path.join(e.directory || "", input.path))
+    return {
+      cwd: e.directory,
+      waiting: e.type === "permission.asked",
+      turn:
+        e.type === "session.execution.started" || e.type === "tool" || /^permission\./.test(e.type || "")
+          ? "start"
+          : e.type === "session.deleted"
+            ? "over"
+            : /^session\.execution\./.test(e.type || "")
+              ? "end"
+              : null,
+      edits:
+        e.type === "tool" && /^(edit|write)$/.test(e.tool) && file ? [{ path: file, text: input.newString || input.content || "", old: input.oldString || "" }] : [],
+    }
+  },
+  cursor(e) {
+    const event = e.hook_event_name
+    return {
+      cwd: Array.isArray(e.workspace_roots) ? e.workspace_roots[0] : null,
+      turn: event === "stop" ? "end" : event === "sessionEnd" ? "over" : "start",
+      edits:
+        event === "afterFileEdit" && e.file_path
+          ? [
+              {
+                path: e.file_path,
+                text: (e.edits || []).map((x) => x.new_string || "").join("\n"),
+                old: (e.edits || []).map((x) => x.old_string || "").join("\n"),
+                after: true,
+              },
+            ]
+          : [],
+    }
+  },
+  antigravity(e) {
+    const event = e.hookEventName
+    const call = e.toolCall || {}
+    const args = call.args || {}
+    const edit = event === "PreToolUse" && /^(edit_file|write_file)$/.test(call.name || "") && args.Path
+    return {
+      cwd: e.cwd || (Array.isArray(e.workspacePaths) ? e.workspacePaths[0] : null),
+      turn: event === "PreInvocation" || event === "PreToolUse" ? "start" : event === "Stop" ? "end" : null,
+      edits: edit ? [{ path: args.Path, text: args.Replacement || args.Content || "", old: args.Target || "" }] : [],
+    }
+  },
+}
+
+/**
+ * An agent's session after its event e (at: when, ms; pid: the agent's
+ * process, when known), from session (or none yet):
+ * { id, kind, cwd, pid, working, waiting, ended, edits, at }.
+ */
+function agentEvent(kind, session, e, at, pid) {
+  const s = session
+    ? { ...session, edits: [...session.edits] }
+    : { id: sessionId(kind, e), kind, cwd: null, working: false, waiting: false, ended: false, edits: [], at }
+  s.at = at
+  if (pid > 1) s.pid = pid
+  const said = AGENT_EVENTS[kind](e)
+  if (said.cwd) s.cwd = said.cwd
+  if (said.turn) s.waiting = !!said.waiting
+  if (said.turn === "start") {
+    s.working = true
+    s.ended = false
+  } else if (said.turn === "end") s.working = false
+  else if (said.turn === "over") {
+    s.working = false
+    s.ended = true
+  }
+  // Each edit numbered in its session, so two in the same second stay two.
+  for (const edit of said.edits)
+    if (edit.path) s.edits.push({ path: edit.path, text: edit.text || "", old: edit.old || "", after: !!edit.after, at, n: (s.n = (s.n || 0) + 1) })
+  if (s.edits.length > AGENT_EDITS) s.edits.splice(0, s.edits.length - AGENT_EDITS)
+  return s
+}
+
+/**
+ * Hook settings in Claude Code's shape (Claude Code's settings.json, Codex's
+ * hooks.json) with Muta's hooks in, running command for each of events
+ * (event → matcher, or null), or taken out (command null), found by mark.
+ * Every other hook stays as it is.
+ */
+function withHookGroups(config, command, events, mark) {
+  const next = { ...config, hooks: { ...(config.hooks || {}) } }
+  const ours = (group) => (group.hooks || []).some((h) => String(h.command || "").includes(mark))
+  // Every event, so an earlier version's (PostToolUse, PermissionRequest) go too.
+  for (const event of new Set([...Object.keys(next.hooks), ...Object.keys(events)])) {
+    const groups = (next.hooks[event] || []).filter((g) => !ours(g))
+    if (command && event in events) {
+      const group = { hooks: [{ type: "command", command, timeout: 5 }] }
+      if (events[event]) group.matcher = events[event]
+      groups.push(group)
+    }
+    if (groups.length) next.hooks[event] = groups
+    else delete next.hooks[event]
+  }
+  if (!Object.keys(next.hooks).length) delete next.hooks
+  return next
+}
+
+/** Cursor's hooks.json with Muta's hooks in (running script) or taken out (script null), leaving every other hook. */
+function withCursorHooks(config, script) {
+  const next = { version: 1, ...config, hooks: { ...(config.hooks || {}) } }
+  for (const event of CURSOR_HOOK_EVENTS) {
+    const hooks = (next.hooks[event] || []).filter((h) => !String(h.command || "").includes(CURSOR_HOOK_MARK))
+    if (script) hooks.push({ command: `sh ${script} ${event}` })
+    if (hooks.length) next.hooks[event] = hooks
+    else delete next.hooks[event]
+  }
+  if (!Object.keys(next.hooks).length) delete next.hooks
+  return next
+}
+
+/** Antigravity's hooks.json with Muta's named hook in (running command) or taken out (command null). */
+function withAntigravityHooks(config, command) {
+  const next = { ...config }
+  delete next[ANTIGRAVITY_HOOK_MARK]
+  if (command) {
+    const handler = { type: "command", command, timeout: 5 }
+    next[ANTIGRAVITY_HOOK_MARK] = { PreInvocation: [handler], PreToolUse: [{ matcher: "*", hooks: [handler] }], Stop: [handler] }
+  }
+  return next
+}
+
+/** What turning each agent on in Settings › AI does, and where. */
+const AGENT_HOOKS_SAY = {
+  claude: "Adds Muta's hooks to Claude Code's settings (~/.claude/settings.json), for every project. New sessions use them.",
+  codex: "Adds Muta's hooks to Codex (~/.codex/hooks.json), for every project. Codex runs them once you approve them in its /hooks screen.",
+  opencode: "Adds Muta's plugin to OpenCode 2 (~/.config/opencode/plugins/muta). It loads when OpenCode's background service restarts (opencode service restart).",
+  cursor: "Adds Muta's hooks to Cursor (~/.cursor/hooks.json), for the app and the cursor-agent CLI. New chats use them.",
+  antigravity: "Adds Muta's hooks to Antigravity (~/.gemini/config/hooks.json), for every project. Its CLI runs them.",
+}
+
+class AgentWatch {
+  /**
+   * onChange({ all: [{ id, kind, waiting }] } | null): every agent at work
+   * in the vault (oldest first), and whether it's waiting on you, or none.
+   */
+  constructor(plugin, onChange) {
+    this.plugin = plugin
+    this.onChange = onChange
+    this.timer = null
+    this.busy = false
+    this.key = ""
+    this.state = null
+    this.roots = null
+    // Every session heard from, by "<agent>:<id>" (agentEvent()).
+    this.sessions = new Map()
+    // How far each event file has been read: { pos, rest }.
+    this.files = new Map()
+    // Edits already reported to onEdit.
+    this.editsSeen = new Map()
+    this.checked = new Map()
+    this.watchers = []
+  }
+
+  /** The user's home folder, where the agents keep their settings and Muta its events. */
+  homeDir() {
+    return require("os").homedir()
+  }
+
+  /**
+   * ~/.muta, readable by you alone: what agents send through their hooks
+   * (prompts, the text they write) is kept there a while.
+   */
+  secure() {
+    const fs = require("fs")
+    try {
+      fs.mkdirSync(this.dir(), { recursive: true, mode: 0o700 })
+      fs.chmodSync(this.dir(), 0o700)
+    } catch {}
+  }
+
+  /** A path in ~/.muta. */
+  dir(...parts) {
+    return require("path").join(this.homeDir(), MUTA_DIR, ...parts)
+  }
+
+  start() {
+    if (this.timer) return
+    this.secure()
+    this.timer = window.setInterval(() => this.poll(), AGENT_POLL_MS)
+    this.watch()
+    this.poll()
+  }
+
+  stop() {
+    window.clearInterval(this.timer)
+    window.clearTimeout(this.soon)
+    this.timer = null
+    for (const w of this.watchers) w.close()
+    this.watchers = []
+    this.markRunning(false)
+    this.set(null)
+  }
+
+  /**
+   * Touches this vault's mark in ~/.muta/running (on) or takes it away: the
+   * hook scripts pass events on only while a mark is fresh. Says whether
+   * none was, before.
+   */
+  markRunning(on) {
+    const fs = require("fs")
+    const path = require("path")
+    const dir = this.dir("running")
+    const base = this.plugin.app.vault.adapter.getBasePath()
+    const id = require("crypto").createHash("sha1").update(base).digest("hex").slice(0, 12)
+    const mine = path.join(dir, id)
+    // Watching agents edit: a mark of its own, so the scripts hold an edit a moment for it.
+    const hold = this.dir("hold", id)
+    const holding = on && this.plugin.settings.agentEditView && (typeof this.plugin.isOpen !== "function" || this.plugin.isOpen())
+    if (!holding) fs.rmSync(hold, { force: true })
+    if (!on) {
+      // Lapses in a minute rather than at once, so a reload carries on where it was.
+      const soon = new Date(Date.now() - (RUNNING_MIN - 1) * 60000)
+      try {
+        fs.utimesSync(mine, soon, soon)
+      } catch {}
+      return false
+    }
+    let fresh = false
+    try {
+      for (const f of fs.readdirSync(dir)) if (Date.now() - fs.statSync(path.join(dir, f)).mtimeMs < RUNNING_MIN * 60000) fresh = true
+    } catch {}
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      const now = new Date()
+      for (const mark of holding ? [mine, hold] : [mine]) {
+        fs.mkdirSync(path.dirname(mark), { recursive: true })
+        if (fs.existsSync(mark)) fs.utimesSync(mark, now, now)
+        else fs.writeFileSync(mark, base)
+      }
+    } catch {}
+    return !fresh
+  }
+
+  /** Checks again the moment an event comes in; the timer stays, in case the watch misses one. */
+  watch() {
+    const fs = require("fs")
+    const dir = this.dir("events")
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      this.watchers.push(
+        fs.watch(dir, { persistent: false }, () => {
+          window.clearTimeout(this.soon)
+          this.soon = window.setTimeout(() => this.poll(), 15)
+        })
+      )
+    } catch {}
+  }
+
+  // ── Each agent's hooks ──────────────────────────────────────────────
+
+  /** The file Muta's hooks (or plugin) for agent kind go in. */
+  hookFile(kind) {
+    const path = require("path")
+    const home = this.homeDir()
+    return {
+      claude: path.join(home, ".claude", "settings.json"),
+      codex: path.join(home, ".codex", "hooks.json"),
+      opencode: path.join(home, ".config", "opencode", "plugins", "muta", "index.js"),
+      cursor: path.join(home, ".cursor", "hooks.json"),
+      antigravity: path.join(home, ".gemini", "config", "hooks.json"),
+    }[kind]
+  }
+
+  /** Whether Muta's hooks for agent kind are in (checked every few seconds at most). */
+  installed(kind, now = Date.now()) {
+    const was = this.checked.get(kind)
+    if (was && now - was.at < 5000) return was.on
+    const mark = { claude: HOOK_MARK, codex: CODEX_HOOK_MARK, opencode: OPENCODE_PLUGIN_MARK, cursor: CURSOR_HOOK_MARK, antigravity: ANTIGRAVITY_HOOK_MARK }[kind]
+    let on = false
+    try {
+      on = require("fs").readFileSync(this.hookFile(kind), "utf8").includes(mark)
+    } catch {}
+    this.checked.set(kind, { at: now, on })
+    return on
+  }
+
+  /** The agents whose hooks are in. */
+  watched() {
+    return AGENTS.filter((kind) => this.installed(kind))
+  }
+
+  /** Puts Muta's hooks for agent kind in (and its script into ~/.muta), or takes them out. */
+  setHooks(kind, on) {
+    const fs = require("fs")
+    this.secure()
+    const path = require("path")
+    const file = this.hookFile(kind)
+    // Claude Code's script keeps its name: sessions already running call it.
+    const script = this.dir(kind === "claude" ? "claude-hook.sh" : `muta-${kind}-hook.sh`)
+    if (on && kind !== "opencode") writeScript(script, hookScript(kind))
+    if (kind === "claude")
+      editJson(file, "Claude Code's settings.json", (c) => withHookGroups(c, on ? `sh "${script}" # ${HOOK_MARK}` : null, CLAUDE_HOOKS, HOOK_MARK))
+    else if (kind === "codex") editJson(file, "Codex's hooks.json", (c) => withHookGroups(c, on ? `sh "${script}"` : null, CODEX_HOOKS, CODEX_HOOK_MARK))
+    // Cursor may run the command without a shell: the mark is in the script's name.
+    else if (kind === "cursor") editJson(file, "Cursor's hooks.json", (c) => withCursorHooks(c, on ? script : null))
+    else if (kind === "antigravity") editJson(file, "Antigravity's hooks.json", (c) => withAntigravityHooks(c, on ? `sh "${script}"` : null))
+    else if (on) writeScript(file, OPENCODE_PLUGIN)
+    else fs.rmSync(path.dirname(file), { recursive: true, force: true })
+    this.checked.delete(kind)
+  }
+
+  /**
+   * Brings Muta's hooks up to date for every agent they're in, and clears
+   * away an earlier version's: its event files, the question script (made
+   * to do nothing, as sessions already running still call it) and answers.
+   */
+  upgrade() {
+    const fs = require("fs")
+    for (const kind of AGENTS)
+      try {
+        this.checked.delete(kind)
+        if (this.installed(kind)) this.setHooks(kind, true)
+      } catch (error) {
+        console.error(`Muta: updating ${AGENT_NAMES[kind]}'s hooks`, error)
+      }
+    for (const old of ["claude-events.jsonl", "cursor-events.jsonl", "claude-events.jsonl.reading", "cursor-events.jsonl.reading", "answers", "claude-permission.sh"])
+      fs.rmSync(this.dir(old), { recursive: true, force: true })
+    if (fs.existsSync(this.dir("claude-question.sh"))) writeScript(this.dir("claude-question.sh"), "#!/bin/sh\nexit 0\n")
+  }
+
+  // ── Reading the events ──────────────────────────────────────────────
+
+  /** Reads the events written since last time into the sessions, deleting old event files. */
+  readEvents(now) {
+    const fs = require("fs")
+    const path = require("path")
+    const dir = this.dir("events")
+    let names = []
+    try {
+      names = fs.readdirSync(dir)
+    } catch {
+      return
+    }
+    const on = new Set(this.watched())
+    // In order, so a session's events across midnight are read in turn.
+    for (const name of names.sort((a, b) => a.slice(a.indexOf("-")).localeCompare(b.slice(b.indexOf("-"))) || a.localeCompare(b))) {
+      const m = name.match(/^([a-z]+)-\d{4}-\d{2}-\d{2}\.jsonl$/)
+      if (!m || !AGENT_EVENTS[m[1]]) continue
+      const kind = m[1]
+      const file = path.join(dir, name)
+      let size
+      try {
+        const st = fs.statSync(file)
+        if (now - st.mtimeMs > EVENT_KEEP_DAYS * 86400000) {
+          fs.rmSync(file, { force: true })
+          this.files.delete(file)
+          continue
+        }
+        size = st.size
+      } catch {
+        continue
+      }
+      // First seen and quiet for a while: nothing in it can still be at work.
+      if (!this.files.has(file) && now - fs.statSync(file).mtimeMs > HOOK_STALE_MS) this.files.set(file, { pos: size, rest: "" })
+      const lines = this.newLines(file, size)
+      if (!on.has(kind)) continue
+      for (const line of lines) {
+        let d
+        try {
+          d = JSON.parse(line)
+        } catch {
+          continue
+        }
+        const e = d && d.event
+        const id = e && sessionId(kind, e)
+        if (!id) continue
+        const key = `${kind}:${id}`
+        this.sessions.set(key, agentEvent(kind, this.sessions.get(key), e, d.at || now, d.pid))
+      }
+    }
+  }
+
+  /** The lines added to event file (size bytes now) since it was last read; the first time, the last EVENT_TAIL bytes'. */
+  newLines(file, size) {
+    const fs = require("fs")
+    let rec = this.files.get(file)
+    if (!rec || size < rec.pos) {
+      rec = { pos: Math.max(0, size - EVENT_TAIL), rest: "" }
+      // Started mid-line: the first, cut off, is dropped.
+      if (rec.pos > 0) rec.rest = false
+      this.files.set(file, rec)
+    }
+    if (size <= rec.pos) return []
+    const fd = fs.openSync(file, "r")
+    let text = ""
+    try {
+      const buf = Buffer.alloc(size - rec.pos)
+      fs.readSync(fd, buf, 0, buf.length, rec.pos)
+      text = buf.toString("utf8")
+    } finally {
+      fs.closeSync(fd)
+    }
+    rec.pos = size
+    const lines = ((rec.rest || "") + text).split("\n")
+    const cut = rec.rest === false
+    rec.rest = lines.pop()
+    if (cut) lines.shift()
+    return lines.filter(Boolean)
+  }
+
+  /** Whether process pid is still running. */
+  alive(pid) {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (error) {
+      return error.code === "EPERM"
+    }
+  }
+
+  set(state) {
+    const key = state ? state.all.map((a) => `${a.id}${a.waiting ? "?" : ""}`).join(",") : ""
+    if (key === this.key) return
+    this.key = key
+    this.state = state
+    this.onChange(state)
+  }
+
+  poll() {
+    if (this.busy || !this.timer) return
+    this.busy = true
+    try {
+      const now = Date.now()
+      if (!this.roots || now - this.roots.at > 30000) this.roots = this.vaultRoots()
+      // No Muta was running for a while (not started, or this one's timer
+      // held back): the scripts let events by, a turn's end among them, so
+      // the sessions read so far are taken as stopped until they're heard from.
+      const missed = this.markRunning(true)
+      this.readEvents(now)
+      if (missed) for (const [key, s] of this.sessions) this.sessions.set(key, { ...s, working: false, waiting: false })
+      const on = new Set(this.watched())
+      const all = []
+      for (const [key, session] of this.sessions) {
+        if (!on.has(session.kind)) continue
+        this.reportEdits(session, now)
+        // Its process is gone (crashed, killed, or quit without ending the turn): over.
+        if (session.working && session.pid && !this.alive(session.pid)) {
+          this.sessions.set(key, { ...session, working: false, waiting: false, ended: true })
+          continue
+        }
+        // Quiet a long while: stopped, unless it's waiting on you (it says nothing until you answer).
+        const quiet = now - session.at > HOOK_STALE_MS && !(session.waiting && session.pid)
+        if (session.ended || quiet) {
+          if (session.ended || now - session.at > AGENT_EDIT_MS) this.sessions.delete(key)
+          continue
+        }
+        if (!session.working) continue
+        const edited = session.edits.some((e) => now - e.at < AGENT_EDIT_MS && this.toVault(e.path))
+        if (!edited && !this.inVault(session.cwd)) continue
+        all.push({ id: key, kind: session.kind, waiting: !!session.waiting })
+      }
+      // In the order each was first seen at work, so their beams keep their places.
+      const seen = (this.firstSeen = this.firstSeen || new Map())
+      for (const a of all) if (!seen.has(a.id)) seen.set(a.id, now)
+      for (const id of seen.keys()) if (!all.some((a) => a.id === id)) seen.delete(id)
+      all.sort((a, b) => seen.get(a.id) - seen.get(b.id))
+      this.set(all.length ? { all } : null)
+    } catch (error) {
+      console.error("Muta: checking for agents", error)
+    } finally {
+      this.busy = false
+    }
+  }
+
+  /** Tells onEdit of each new edit to a note in the vault (for "see what changed"), once. */
+  reportEdits(session, now) {
+    for (const e of session.edits) {
+      if (now - e.at > AGENT_EDIT_MS) continue
+      const key = `${session.kind}:${session.id}:${e.n}`
+      if (this.editsSeen.has(key)) continue
+      this.editsSeen.set(key, now)
+      const file = this.toVault(e.path)
+      if (file && this.onEdit) this.onEdit({ kind: session.kind, file, text: e.text, old: e.old, after: e.after, at: e.at })
+    }
+    for (const [key, at] of this.editsSeen) if (now - at > AGENT_EDIT_MS) this.editsSeen.delete(key)
+  }
+
+  /**
+   * The vault's folder, the folders and files it links to from elsewhere (two
+   * levels deep), and the projects those are in (the git repositories holding
+   * them, once each).
+   */
+  vaultRoots() {
+    const fs = require("fs")
+    const path = require("path")
+    const base = this.plugin.app.vault.adapter.getBasePath()
+    const links = []
+    const scan = (dir, rel, depth) => {
+      let names = []
+      try {
+        names = fs.readdirSync(dir)
+      } catch {}
+      for (const name of names) {
+        if (name.startsWith(".")) continue
+        const full = path.join(dir, name)
+        const at = rel ? `${rel}/${name}` : name
+        try {
+          const st = fs.lstatSync(full)
+          if (st.isSymbolicLink()) links.push([at, fs.realpathSync(full)])
+          else if (st.isDirectory() && depth < 1) scan(full, at, depth + 1)
+        } catch {}
+      }
+    }
+    scan(base, "", 0)
+    let real = base
+    try {
+      real = fs.realpathSync(base)
+    } catch {}
+    // Not a repository round the whole home folder (dotfiles kept in git): every agent would count.
+    const home = this.realpath(this.homeDir())
+    const projects = [...new Set(links.map(([, target]) => gitRoot(target)).filter((p) => p && !within(home, p)))]
+    return { at: Date.now(), real, links, projects }
+  }
+
+  /** The projects the vault links into, when agents working in them count (Settings › AI). */
+  projects() {
+    return this.plugin.settings.agentLinkedProjects ? this.roots.projects : []
+  }
+
+  /** Whether folder cwd is inside the vault (or a folder it links to, or with the setting on, a project it links into). */
+  inVault(cwd) {
+    if (!cwd) return false
+    const real = this.realpath(cwd)
+    const { roots } = this
+    return (
+      within(real, roots.real) ||
+      roots.links.some(([, target]) => within(real, target)) ||
+      this.projects().some((p) => within(real, p))
+    )
+  }
+
+  /** The vault's Markdown note at file path p, or null. */
+  toVault(p) {
+    if (!p) return null
+    const real = this.realpath(p)
+    const { roots } = this
+    let rel = null
+    if (within(real, roots.real)) rel = real.slice(roots.real.length + 1)
+    else
+      for (const [at, target] of roots.links)
+        if (within(real, target)) {
+          rel = real === target ? at : `${at}/${real.slice(target.length + 1)}`
+          break
+        }
+    const file = rel && this.plugin.app.vault.getAbstractFileByPath(rel)
+    return file instanceof TFile && file.extension === "md" ? file : null
+  }
+
+  realpath(p) {
+    try {
+      return require("fs").realpathSync(p)
+    } catch {
+      return p
+    }
+  }
+}
+
+/** How each agent starts in a terminal with a first prompt (the prompt follows, quoted). */
+const AGENT_LAUNCH = {
+  claude: "claude",
+  codex: "codex",
+  opencode: "opencode --prompt",
+  cursor: "cursor-agent",
+  antigravity: "agy -i",
+}
+
+/**
+ * The first prompt for an agent sent a note: the note as an @ reference
+ * (file: its path from where the agent starts, quoted when it has spaces),
+ * so the agent reads it itself rather than being handed its text, and an ask
+ * to wait for what you want done with it. Claude Code takes the file in with
+ * the prompt; the others read it with their own tools.
+ */
+function agentPrompt(file) {
+  const ref = /\s/.test(file) ? `@"${file}"` : `@${file}`
+  return `${ref}\n\nThis is the note I want to work on. Read it, then wait for what I ask.\n`
+}
+
+/** The git repository folder dir is in, or null. */
+function gitRoot(dir) {
+  const fs = require("fs")
+  const path = require("path")
+  for (let d = dir; d && d !== path.dirname(d); d = path.dirname(d)) if (fs.existsSync(path.join(d, ".git"))) return d
+  return null
+}
+
+/**
+ * The lower half of each pill's outline (pills: { x, y, w, h } in a box
+ * width by height), as an SVG: down its sides from half way, round its lower
+ * corners and along its bottom, fading in from the middle, for the beams'
+ * light on the buttons beside the notch to show through.
+ */
+function keysOutline(pills, width, height) {
+  const r = 7.5
+  const paths = pills
+    .map((p) => {
+      const x0 = p.x + 0.5
+      const x1 = p.x + p.w - 0.5
+      const y1 = p.y + p.h - 0.5
+      const mid = p.y + p.h / 2
+      return `<path d="M${x0},${mid} L${x0},${y1 - r} A${r},${r} 0 0 0 ${x0 + r},${y1} L${x1 - r},${y1} A${r},${r} 0 0 0 ${x1},${y1 - r} L${x1},${mid}" fill="none" stroke="url(#fade)" stroke-width="1"/>`
+    })
+    .join("")
+  const fade = `<linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs>${fade}</defs>${paths}</svg>`
+}
+
+/** The keys to hold while hovering a link to preview it (settings.hoverKey). */
+const HOVER_KEYS = { meta: "⌘ Command", alt: "⌥ Option", ctrl: "⌃ Control", shift: "⇧ Shift", none: "None: any hover" }
+
+/**
+ * Muta's menu (the top bar's sliders button), from the agents watched
+ * (Settings › AI) and Obsidian's vaults ([{ name, path, current }]): items of
+ * { title, icon, checked, action } (action: { send: agent }, { vault: path },
+ * { command: id } or { settings: true }), { submenu } in place of an action,
+ * and { separator: true } between groups.
+ */
+function menuItems(agents, vaults = []) {
+  return [
+    agents.length
+      ? { title: "Send to agent", icon: "bot", submenu: agents.map((kind) => ({ title: AGENT_NAMES[kind], action: { send: kind } })) }
+      : { title: "Send to agent (none turned on in Settings › AI)", icon: "bot", disabled: true },
+    { separator: true },
+    {
+      title: "Vaults",
+      icon: "folder",
+      submenu: [
+        // The others to switch to, by name; this one ticked.
+        ...[...vaults]
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((v) => (v.current ? { title: v.name, checked: true, disabled: true } : { title: v.name, action: { vault: v.path } })),
+        ...(vaults.length ? [{ separator: true }] : []),
+        { title: "Manage vaults…", action: { command: "app:open-vault" } },
+      ],
+    },
+    { title: "Muta settings…", icon: "settings", action: { settings: true } },
+  ]
+}
+
+/** s for a POSIX shell, in single quotes. */
+const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`
+/** s as an AppleScript string. */
+const appleQuote = (s) => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+
+/** Writes an executable script. */
+function writeScript(file, text) {
+  const fs = require("fs")
+  try {
+    if (fs.readFileSync(file, "utf8") === text) return
+  } catch {}
+  fs.mkdirSync(require("path").dirname(file), { recursive: true })
+  fs.writeFileSync(file, text, { mode: 0o755 })
+}
+
+/** Rewrites JSON file through change (from {} if it isn't there); one that can't be read is left alone (named what for the error). */
+function editJson(file, what, change) {
+  const fs = require("fs")
+  let data = {}
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"))
+  } catch {
+    if (fs.existsSync(file)) throw new Error(`${what} couldn't be read, so it was left as it is`)
+  }
+  const text = JSON.stringify(change(data), null, 2) + "\n"
+  // Unchanged (hooks brought up to date on every load): left alone.
+  if (fs.existsSync(file) && JSON.stringify(data, null, 2) + "\n" === text) return
+  fs.mkdirSync(require("path").dirname(file), { recursive: true })
+  fs.writeFileSync(file, text)
+}
+
+/** An edit's lines as they read on the page: those it adds (all its new ones when it only rearranges) and those it takes away. */
+function editLines(old, text) {
+  const was = changedLines(old)
+  const now = changedLines(text)
+  const added = now.filter((l) => !was.includes(l))
+  return { added: added.length ? added : now, removed: was.filter((l) => !now.includes(l)) }
+}
+
+/** The page's blocks of text an edit can land in: paragraphs, list items, headings, table cells, callout titles, code. */
+function editBlocks(page) {
+  return [...page.querySelectorAll(".markdown-preview-sizer :is(p, li, h1, h2, h3, h4, h5, h6, td, th, .callout-title-inner, pre)")]
+}
+
+/** A block's text, its spaces evened out. */
+const blockText = (el) => el.textContent.replace(/\s+/g, " ").trim()
+
+/**
+ * Whether edit's change is on the page (its blocks): the lines it adds are
+ * there, or with none to add, the lines it takes away are gone.
+ */
+function landed(blocks, edit) {
+  const { added, removed } = editLines(edit.old, edit.text)
+  const has = (line) => blocks.some((el) => blockText(el).includes(line))
+  if (changedLines(edit.text).length) return added.every(has)
+  return removed.length > 0 && !removed.some(has)
+}
+
+/** Of blocks, those not holding another of them: a list item's own text, not its whole list. */
+function innermost(blocks) {
+  return blocks.filter((el) => !blocks.some((o) => o !== el && el.contains(o)))
+}
+
+/** The innermost block holding each of lines (as changedLines() gives them), once each. */
+function blocksWith(blocks, lines) {
+  const out = []
+  for (const line of lines) {
+    const holders = blocks.filter((el) => {
+      const t = blockText(el)
+      return t.includes(line) || (line.includes(t) && t.length >= 12)
+    })
+    const el = innermost(holders)[0]
+    if (el && !out.includes(el)) out.push(el)
+  }
+  return out
+}
+
+/**
+ * The lines of an edit's new text as they'd read on the rendered page:
+ * Markdown's marks taken off (headings, lists, quotes, emphasis, links,
+ * code), blank and very short lines left out.
+ */
+function changedLines(text) {
+  return String(text || "")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*>+\s?/, "")
+        .replace(/^\s*(#{1,6}\s+|[-*+]\s+(\[.\]\s+)?|\d+[.)]\s+)/, "")
+        .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
+        .replace(/\[\[([^\]]+)\]\]/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/(\*\*|__|==|~~|`)/g, "")
+        .replace(/(^|\W)[*_](\S.*?\S|\S)[*_](?=\W|$)/g, "$1$2")
+        .replace(/^\[!\w+\][+-]?\s*/, "")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter((line) => line.length >= 4 && !/^[-|:\s]+$/.test(line))
+}
+
+/**
+ * A flick's bounce past a page's end, starting at the page's own speed v
+ * (px/ms) so it never stalls or jumps as it hits the end: a critically
+ * damped spring, x(t) = v·t·e^(−t/τ), always the same pace, its distance
+ * eased off towards BOUNCE_MAX (tanh keeps the speed it starts at; stiffening
+ * the spring instead made fast flicks snap back). Points a frame (8ms)
+ * apart, ending back at 0.
+ */
+function bouncePath(v) {
+  const tau = BOUNCE_TAU_MS
+  const duration = tau * 9
+  const points = []
+  for (let t = 0; t <= duration; t += 8) {
+    const free = v * t * Math.exp(-t / tau)
+    // Over its last moments it eases to exactly 0, so even a hard flick doesn't pop into place at the end.
+    const settle = Math.min(1, (duration - t) / BOUNCE_SETTLE_MS)
+    points.push({ t, x: BOUNCE_MAX * Math.tanh(free / BOUNCE_MAX) * settle * settle * (3 - 2 * settle), offset: t / duration })
+  }
+  points.push({ t: duration, x: 0, offset: 1 })
+  return { points, duration }
+}
+
+/** Whether path p is folder dir or inside it. */
+const within = (p, dir) => p === dir || p.startsWith(dir + "/")
+
 module.exports = class extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, (await this.loadData()) || (await this.fromFloatingPreview()))
+    // Settings an earlier version kept: following along, and which agents to watch (now, those with hooks in).
+    for (const key of ["agentAutoFollow", "agentClaude", "agentCodex", "agentOpencode", "agentAntigravity", "agentCursor"]) delete this.settings[key]
     this.addSettingTab(new MutaSettings(this.app, this))
     this.patchMenus()
+    // Local agents at work in this vault: a beam for each (agents).
+    this.agent = null
+    this.agents = new AgentWatch(this, (state) => this.onAgent(state))
+    this.agents.onEdit = (edit) => this.onAgentEdit(edit)
+    this.agents.upgrade()
+    this.pendingEdits = []
+    if (this.settings.agentIndicator) this.agents.start()
+    // An agent's edit to the note on show: it re-renders, then the change types in.
+    this.registerEvent(
+      this.app.vault.on("modify", (file) => {
+        if (this.leaf && this.leaf.view.file === file) window.setTimeout(() => this.playEdits(file), EDIT_RENDER_MS)
+      })
+    )
     this.leaf = null
     this.win = null
     this.next = null
@@ -188,14 +1278,32 @@ module.exports = class extends Plugin {
       )
       if (!(file instanceof TFile) || file.extension !== "md")
         return original.apply(this, arguments)
-      // The note you hovered from (not links inside the preview itself) gives the switcher its order when no order notes are set.
-      const fromPreview = targetEl && targetEl.ownerDocument.body.classList.contains("muta-window")
-      if (!fromPreview && sourcePath) plugin.sourcePath = sourcePath
-      plugin.schedule(file, plugin.direction(targetEl))
+      // Links inside the preview itself don't switch it on hover (clicking one
+      // goes there), so reading it never jumps away under the cursor.
+      if (targetEl && targetEl.ownerDocument.body.classList.contains("muta-window")) return
+      // Only with the hover key held, so it doesn't open by accident; pressed
+      // while still over the link, it opens then (watchHoverKey).
+      if (!plugin.hoverKeyHeld()) {
+        plugin.pendingHover = { file, targetEl, sourcePath }
+        return
+      }
+      plugin.previewLink(file, targetEl, sourcePath)
     }
     this.register(() => {
       instance.onLinkHover = original
     })
+    this.watchHoverKey(window)
+    // And Obsidian's other windows: open now, and opened later.
+    this.app.workspace.onLayoutReady(() =>
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        const win = leaf.view && leaf.view.containerEl.win
+        if (win && win !== window) this.watchHoverKey(win)
+      })
+    )
+    this.registerEvent(this.app.workspace.on("window-open", (w) => this.watchHoverKey(w.win)))
+
+    // Switching Obsidian between light and dark switches the window's glass too.
+    this.registerEvent(this.app.workspace.on("css-change", () => this.applySettings()))
 
     this.addCommand({
       id: "toggle-preview-window",
@@ -208,15 +1316,393 @@ module.exports = class extends Plugin {
     })
   }
 
+  /** Shows a hovered link's note. */
+  previewLink(file, targetEl, sourcePath) {
+    this.pendingHover = null
+    // The note you hovered from gives the switcher its order when no order notes are set.
+    if (sourcePath) this.sourcePath = sourcePath
+    this.schedule(file, this.direction(targetEl), "y", true)
+  }
+
+  /** Whether the hover key is held (from the last mouse or key event in any of Obsidian's windows). */
+  hoverKeyHeld() {
+    const key = this.settings.hoverKey
+    return key === "none" || !!(this.mods && this.mods[key])
+  }
+
+  /**
+   * Keeps track of the modifier keys in a window: mouse events carry them, so
+   * they're right as a link is hovered; pressing the hover key while still over
+   * a link previews it.
+   */
+  watchHoverKey(win) {
+    this.hoverKeyWins = this.hoverKeyWins || new WeakSet()
+    if (!win || this.hoverKeyWins.has(win)) return
+    this.hoverKeyWins.add(win)
+    const track = (e) => {
+      this.mods = { meta: e.metaKey, alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey }
+    }
+    this.registerDomEvent(win, "mouseover", track, true)
+    this.registerDomEvent(win, "mousemove", track, true)
+    this.registerDomEvent(win, "keyup", track, true)
+    this.registerDomEvent(win, "blur", () => (this.mods = null))
+    this.registerDomEvent(win, "keydown", (e) => {
+      track(e)
+      const pending = this.pendingHover
+      if (!pending || !this.hoverKeyHeld()) return
+      const el = pending.targetEl
+      if (el && el.isConnected && el.matches(":hover")) this.previewLink(pending.file, el, pending.sourcePath)
+      else this.pendingHover = null
+    }, true)
+  }
+
   onunload() {
+    this.agents.stop()
     this.closeWindow()
   }
 
-  /** Shows the hovered file at once; while one is loading, only the latest hover is kept. */
-  schedule(file, direction = 1, axis = "y") {
+  // ── Agents: a beam for each one at work in the vault ────────────────
+
+  /** Agents started or stopped working in the vault. */
+  onAgent(state) {
+    this.agent = state
+    this.showAgent()
+  }
+
+  /** The window's beams, for the agents at work (styles.css). */
+  showAgent() {
+    const doc = this.leaf && this.leaf.view.containerEl.ownerDocument
+    if (!doc || doc === document) return
+    const { agent } = this
+    doc.body.classList.toggle("has-agent", !!agent)
+    this.showBeams(doc, agent ? agent.all : [])
+  }
+
+  // ── Watching agents edit (experimental) ────────────────────────────
+
+  /**
+   * An agent is about to change the note on show (Cursor: just has): the
+   * text it replaces is tinted in its colour and scrolled to; once the page
+   * has the change, the new text types in behind a cursor in its colour
+   * (playEdits()). Edits from a while ago (read back after a reload) and to
+   * other notes are left alone.
+   */
+  onAgentEdit(edit) {
+    if (!this.settings.agentEditView || Date.now() - edit.at > EDIT_FRESH_MS) return
+    const page = this.page()
+    if (!page || !this.leaf || this.leaf.view.file !== edit.file) return
+    const blocks = editBlocks(page)
+    const pending = { ...edit, seen: Date.now(), before: new Set(blocks.map(blockText)), tinted: [] }
+    // Its change is on the page already (it came in late): it types in now.
+    if (landed(blocks, pending)) {
+      pending.before = null
+      this.pendingEdits.push(pending)
+      return this.playEdits(edit.file)
+    }
+    // Cursor's: the file has changed, but the page hasn't caught up yet.
+    if (edit.after) pending.before = null
+    if (edit.old) {
+      pending.tinted = blocksWith(blocks, changedLines(edit.old))
+      for (const el of pending.tinted) {
+        el.dataset.mutaAgent = edit.kind
+        el.addClass("muta-edit-old")
+      }
+      if (pending.tinted[0]) this.scrollToEdit(pending.tinted[0])
+    }
+    this.pendingEdits.push(pending)
+    this.watchPage(page, edit.file)
+    // Waiting on you to allow it, or denied: the tint goes after a while.
+    window.setTimeout(() => pending.tinted.forEach((el) => el.removeClass("muta-edit-old")), EDIT_TINT_MS)
+  }
+
+  /**
+   * Plays the edits waiting on the note on show the moment its page changes,
+   * before the change is drawn, so the new text never shows before it types
+   * in. Stops once none are waiting.
+   */
+  watchPage(page, file) {
+    if (this.editObserver && this.editObserver.page === page) return
+    if (this.editObserver) this.editObserver.disconnect()
+    const observer = new page.ownerDocument.defaultView.MutationObserver(() => {
+      if (!page.isConnected || !this.pendingEdits.some((p) => p.file === file)) {
+        observer.disconnect()
+        if (this.editObserver === observer) this.editObserver = null
+        return
+      }
+      this.playEdits(file, true)
+    })
+    observer.page = page
+    observer.observe(page, { childList: true, subtree: true, characterData: true })
+    this.editObserver = observer
+  }
+
+  /**
+   * The note on show changed: each edit waiting for it types in, in turn,
+   * where the page changed. early: as the page changes (watchPage()), when
+   * an edit whose change isn't on the page yet keeps waiting.
+   */
+  playEdits(file, early = false) {
+    const page = this.page()
+    if (!page || !this.leaf || this.leaf.view.file !== file) return
+    const now = Date.now()
+    this.pendingEdits = this.pendingEdits.filter((p) => now - p.seen < EDIT_KEEP_MS)
+    const blocks = editBlocks(page)
+    const isNew = (p) => (p.before ? innermost(blocks.filter((el) => !p.before.has(blockText(el)))) : [])
+    // Only edits now on the page: one denied, or still waiting on you, waits on
+    // (and other changes to the page, yours say, aren't taken for it).
+    const due = this.pendingEdits.filter((p) => p.file === file && landed(blocks, p))
+    if (!due.length) return
+    this.pendingEdits = this.pendingEdits.filter((p) => !due.includes(p))
+    let first = null
+    let delay = 0
+    for (const p of due) {
+      p.tinted.forEach((el) => el.removeClass("muta-edit-old"))
+      const { added, removed } = editLines(p.old, p.text)
+      // Where its new lines are, those new on the page since it was heard of first.
+      const holding = blocksWith(blocks, added)
+      const fresh = isNew(p).filter((el) => holding.includes(el))
+      let changed = fresh.length ? fresh : holding
+      changed = changed.slice(0, EDIT_MAX_BLOCKS)
+      // Heard of only once the page had it (the usual case: the agent writes as
+      // soon as its hook returns), what it replaced shows a moment, struck
+      // through, before the new text types in.
+      if (removed.length && !p.tinted.length && changed[0] && !reduceMotion())
+        delay = this.ghostOld(changed[0], p.kind, removed.join(" "), delay)
+      for (const el of changed) {
+        first = first || el
+        delay = this.typeIn(page, el, p.kind, delay)
+      }
+    }
+    if (first) this.scrollToEdit(first)
+  }
+
+  /** What edit replaced, shown at the start of block el from start (ms), struck through in the agent's colour, then gone; returns when the new text can start. */
+  ghostOld(el, kind, text, start) {
+    const ghost = el.ownerDocument.createElement("span")
+    ghost.className = "muta-edit-ghost"
+    ghost.dataset.mutaAgent = kind
+    ghost.textContent = text
+    ghost.style.animationDelay = `${start}ms, ${start + 450}ms`
+    el.prepend(ghost)
+    window.setTimeout(() => ghost.remove(), start + 720)
+    return start + 760
+  }
+
+  /** Scrolls the page to el when it isn't in view (at once with Reduce motion). */
+  scrollToEdit(el) {
+    const page = this.page()
+    if (!page) return
+    const r = el.getBoundingClientRect()
+    const p = page.getBoundingClientRect()
+    if (r.top >= p.top + 24 && r.bottom <= p.bottom - 24) return
+    el.scrollIntoView({ block: "center", behavior: reduceMotion() ? "auto" : "smooth" })
+  }
+
+  /**
+   * Types block el in, word by word from start (ms), behind a cursor in the
+   * agent's colour that moves along the words; returns when it ends. Its
+   * words go back to plain text after. With Reduce motion, the cursor just
+   * stands at its end a moment.
+   */
+  typeIn(page, el, kind, start) {
+    const doc = el.ownerDocument
+    const words = []
+    const walker = doc.createTreeWalker(el, 4) // text nodes
+    const nodes = []
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (node.nodeValue.trim() && !node.parentElement.closest(".muta-edit-ghost")) nodes.push(node)
+    }
+    if (!reduceMotion())
+      for (const node of nodes) {
+        const parts = doc.createDocumentFragment()
+        for (const part of node.nodeValue.split(/(\s+)/)) {
+          if (!part) continue
+          if (/^\s+$/.test(part)) parts.append(part)
+          else {
+            const w = doc.createElement("span")
+            w.className = "muta-typed"
+            w.textContent = part
+            parts.append(w)
+            words.push(w)
+          }
+        }
+        node.replaceWith(parts)
+      }
+    // The page's one cursor: one already showing (an earlier block or edit)
+    // first glides over to this block, and typing waits for it.
+    const shown = page.mutaCaret && page.mutaCaret.isConnected ? page.mutaCaret : null
+    const travel = (shown || start > 0) && !reduceMotion() ? EDIT_CARET_TRAVEL_MS : 0
+    const from = start
+    start += travel
+    const step = words.length ? Math.min(EDIT_WORD_MS, EDIT_TYPE_MAX_MS / words.length) : 0
+    words.forEach((w, i) => (w.style.animationDelay = `${start + i * step}ms`))
+    const end = start + words.length * step
+    const caret = shown || page.createDiv({ cls: "muta-caret" })
+    if (!shown) caret.style.visibility = "hidden"
+    page.mutaCaret = caret
+    // Measured as it sets off, once what's before it (the old text shown
+    // struck through, an earlier block typing in) has settled: from where it
+    // is, it eases over to this block's first word, then glides along the
+    // words' ends as they type in.
+    window.setTimeout(() => {
+      if (!caret.isConnected || page.mutaCaret !== caret) return
+      caret.mutaUntil = end
+      caret.dataset.mutaAgent = kind
+      caret.removeClass("is-done", "is-leaving")
+      const pageBox = page.getBoundingClientRect()
+      const at = (r) => [r.right - pageBox.left + 1, r.top - pageBox.top + page.scrollTop, r.height]
+      const stops = (words.length ? words : [el]).map((w) => at(w.getBoundingClientRect()))
+      const place = ([x, y]) => `translate(${x}px, ${y}px)`
+      // Where it is right now, mid-glide or not.
+      const here = caret.style.visibility === "hidden" ? null : caret.ownerDocument.defaultView.getComputedStyle(caret).transform
+      caret.getAnimations().forEach((a) => a.cancel())
+      caret.style.height = `${stops[0][2]}px`
+      caret.style.visibility = ""
+      if (reduceMotion()) return (caret.style.transform = place(stops[stops.length - 1]))
+      const glide = end - from
+      const frames = stops.map((s, i) => ({
+        transform: place(s),
+        offset: (start - from + (stops.length > 1 ? (i / (stops.length - 1)) * (end - start) : 0)) / glide,
+        easing: "linear",
+      }))
+      if (here && here !== "none") frames.unshift({ transform: here, offset: 0, easing: "cubic-bezier(0.32, 0.72, 0, 1)" })
+      else frames[0].offset = 0
+      caret.style.transform = frames[frames.length - 1].transform
+      caret.animate(frames, { duration: Math.max(glide, 1), easing: "linear" })
+    }, from)
+    // Done typing: it blinks where it stopped, for the agent's next edit to
+    // glide on from, and fades once none has come for a while.
+    window.setTimeout(() => caret.mutaUntil === end && caret.addClass("is-done"), end)
+    window.setTimeout(() => {
+      if (caret.mutaUntil !== end) return
+      caret.addClass("is-leaving")
+      window.setTimeout(() => {
+        if (caret.mutaUntil !== end) return caret.removeClass("is-leaving")
+        caret.remove()
+        if (page.mutaCaret === caret) page.mutaCaret = null
+      }, 300)
+    }, end + EDIT_CARET_LINGER_MS)
+    window.setTimeout(() => {
+      for (const w of words) if (w.isConnected) w.replaceWith(w.textContent)
+      if (el.isConnected) el.normalize()
+    }, end + 400)
+    return end + 120
+  }
+
+  /**
+   * A beam for each agent at work (styles.css): round the page's edge, and
+   * its light on the window's outer edge, in the agent's colours. Several are
+   * spread evenly round the edge, each shortened to its share, and slide
+   * apart or together as agents come and go; one that's stopped fades out.
+   * They all turn together: each starts at the same point of the turn.
+   */
+  showBeams(doc, agents) {
+    const page = this.leaf.view.contentEl
+    const beams = (this.beams = this.beams || new Map())
+    const shown = agents.slice(0, MAX_BEAMS)
+    const header = this.leaf.view.headerEl
+    // The window was opened again, or the page replaced: its beams are new.
+    for (const [id, beam] of beams)
+      if (!beam.glow.isConnected || beam.glow.parentElement !== page || beam.keys.parentElement !== header) {
+        for (const el of [beam.glow, beam.rim, beam.keys]) el.remove()
+        beams.delete(id)
+      }
+    const sync = `${-(performance.now() % BEAM_TURN_MS)}ms, 0ms`
+    for (const a of shown) {
+      let beam = beams.get(a.id)
+      if (beam && beam.leaving) {
+        window.clearTimeout(beam.leaving)
+        beam.leaving = 0
+        for (const el of [beam.glow, beam.rim, beam.keys]) el.removeClass("is-leaving")
+      }
+      if (!beam) {
+        const glow = page.createDiv({ cls: "muta-agent-glow" })
+        glow.createDiv({ cls: "muta-agent-haze" })
+        glow.createDiv({ cls: "muta-agent-bloom" })
+        const rim = doc.body.createDiv({ cls: "muta-agent-rim" })
+        // The edges of the buttons beside the notch catch its light too.
+        const keys = header.createDiv({ cls: "muta-agent-rim muta-agent-keys" })
+        beam = { glow, rim, keys, leaving: 0 }
+        beams.set(a.id, beam)
+        for (const el of [glow, rim, keys]) {
+          el.dataset.agent = a.kind
+          el.style.animationDelay = sync
+        }
+      }
+    }
+    // Spread round the edge: each its share of the turn, new ones starting where the last left off.
+    // One waiting on you pulses (styles.css).
+    shown.forEach((a, i) => {
+      const beam = beams.get(a.id)
+      for (const el of [beam.glow, beam.rim, beam.keys]) {
+        el.toggleClass("is-waiting", !!a.waiting)
+        el.style.setProperty("--muta-beam-offset", `${(360 / shown.length) * i}deg`)
+        el.style.setProperty("--muta-beam-span", `${360 / shown.length}deg`)
+      }
+    })
+    for (const [id, beam] of beams)
+      if (!shown.some((a) => a.id === id) && !beam.leaving) {
+        for (const el of [beam.glow, beam.rim, beam.keys]) el.addClass("is-leaving")
+        beam.leaving = window.setTimeout(() => {
+          for (const el of [beam.glow, beam.rim, beam.keys]) el.remove()
+          beams.delete(id)
+        }, 500)
+      }
+    if (shown.length) this.watchKeys(doc)
+  }
+
+  /**
+   * Keeps the lower outline of the buttons beside the notch (two pills: back
+   * and forward; edit, Muta's menu and More options) as the mask the beams'
+   * light on them shows through (styles.css's .muta-agent-keys), as the
+   * window docks, undocks or changes size.
+   */
+  watchKeys(doc) {
+    const win = doc.defaultView
+    if (this.keysWatched !== doc) {
+      this.keysWatched = doc
+      const update = () => this.beams && this.beams.size && this.updateKeys()
+      new win.MutationObserver(update).observe(doc.body, { attributes: true, attributeFilter: ["class"] })
+      win.addEventListener("resize", update)
+    }
+    this.updateKeys()
+  }
+
+  updateKeys() {
+    const view = this.leaf && this.leaf.view
+    const header = view && view.headerEl
+    if (!header) return
+    const h = header.getBoundingClientRect()
+    if (!h.width || !h.height) return
+    const box = (els) => {
+      const rs = els.filter(Boolean).map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.height)
+      if (!rs.length) return null
+      return {
+        left: Math.min(...rs.map((r) => r.left)),
+        top: Math.min(...rs.map((r) => r.top)),
+        right: Math.max(...rs.map((r) => r.right)),
+        bottom: Math.max(...rs.map((r) => r.bottom)),
+      }
+    }
+    const pills = [
+      box([header.querySelector(".view-header-nav-buttons")]),
+      box([...header.querySelectorAll(".view-actions > .view-action:not(.muta-close)"), view.moreOptionsButtonEl]),
+    ].filter(Boolean)
+    const svg = keysOutline(pills.map((r) => ({ x: r.left - h.left, y: r.top - h.top, w: r.right - r.left, h: r.bottom - r.top })), h.width, h.height)
+    header.style.setProperty("--muta-keys-mask", `url("data:image/svg+xml,${encodeURIComponent(svg)}")`)
+  }
+
+  /**
+   * Shows the hovered file at once; while one is loading, only the latest
+   * hover is kept. peek: it came from a link hovered in Obsidian, so a window
+   * docked at the notch comes out to show it.
+   */
+  schedule(file, direction = 1, axis = "y", peek = false) {
     this.next = file
     this.nextDirection = direction
     this.nextAxis = axis
+    this.nextPeek = peek
     if (!this.busy) this.drain()
   }
 
@@ -227,8 +1713,15 @@ module.exports = class extends Plugin {
         const file = this.next
         const direction = this.nextDirection || 1
         const axis = this.nextAxis || "y"
+        const peek = this.nextPeek
         this.next = null
-        await this.show(file, direction, axis)
+        try {
+          await this.show(file, direction, axis, peek)
+        } catch (error) {
+          console.error("Muta: showing a page", error)
+          // Failed before it could show: no invisible window left catching clicks.
+          if (this.hidden) this.closeWindow()
+        }
       }
     } finally {
       this.busy = false
@@ -244,22 +1737,28 @@ module.exports = class extends Plugin {
     )
   }
 
-  async show(file, direction = 1, axis = "y") {
+  async show(file, direction = 1, axis = "y", peek = false) {
     if (!this.isOpen()) {
       this.closeWindow()
-      await this.openWindow()
+      if (!(await this.openWindow())) return
     }
+    // Docked at the notch, it grows out to show a page hovered in Obsidian (and
+    // stays out a moment); a step from inside the window doesn't hold it out.
+    if (this.pip && peek) this.pip.peek()
     const { leaf } = this
-    if (!leaf || (leaf.view.file && leaf.view.file.path === file.path)) return
+    if (!leaf || (leaf.view.file && leaf.view.file.path === file.path)) return this.reveal()
     const old = this.snapshot()
     await leaf.openFile(file, { active: false, state: { mode: "preview" } })
     this.attach()
     this.addCloseButton()
+    this.addMenuButton()
+    this.showAgent()
     const raf = leaf.view.containerEl.win || window
     if (this.updateFades) raf.setTimeout(this.updateFades, 50)
     this.collapsePending = true
     this.collapseProperties()
     this.crossfade(old, direction, axis)
+    this.reveal()
     this.markCurrent(file)
     this.updateSwitcher(file)
     // The page renders over a few frames; place the rail's marks once it has.
@@ -399,9 +1898,6 @@ module.exports = class extends Plugin {
 
   buildSwitcher(doc) {
     const el = doc.body.createDiv({ cls: "muta-switcher" })
-    // The roadmap list pops out above the bar, over the page.
-    const popout = doc.body.createDiv({ cls: "muta-switcher-popout" })
-    const list = popout.createDiv({ cls: "muta-switcher-list" })
     const bar = el.createDiv({ cls: "muta-switcher-bar" })
     const prev = bar.createEl("button", { cls: "muta-switcher-step", attr: { "aria-label": "Previous feature", "data-tooltip-position": "top" } })
     setIcon(prev, "chevron-left")
@@ -412,7 +1908,6 @@ module.exports = class extends Plugin {
     // The text slides as you step through the roadmap; the button stays put.
     const label = title.createSpan({ cls: "muta-switcher-label" })
     const name = label.createSpan({ cls: "muta-switcher-name" })
-    const where = label.createSpan({ cls: "muta-switcher-where" })
     const next = bar.createEl("button", { cls: "muta-switcher-step", attr: { "aria-label": "Next feature", "data-tooltip-position": "top" } })
     setIcon(next, "chevron-right")
     prev.addEventListener("click", () => this.step(-1))
@@ -423,19 +1918,76 @@ module.exports = class extends Plugin {
     // The name opens the list; picking a feature or clicking elsewhere closes it.
     const body = doc.body
     title.addEventListener("click", () => {
-      const open = !body.classList.contains("is-switcher-open")
-      body.classList.toggle("is-switcher-open", open)
-      if (open) this.fillSwitcher()
+      if (body.classList.contains("is-switcher-open")) this.closeMenu()
+      else this.openMenu()
     })
     doc.addEventListener(
       "pointerdown",
       (event) => {
-        if (popout.contains(event.target) || title.contains(event.target)) return
-        body.classList.remove("is-switcher-open")
+        if (!title.contains(event.target)) this.closeMenu()
       },
       true
     )
-    return { el, popout, list, title, label, name, where }
+    // The menu is its own window (pip-main.js): a pick goes there, and closing
+    // keeps the bottom bar open until the menu is back in its button.
+    const win = doc.defaultView
+    win.mutaMenuPick = (index) => this.go(index)
+    win.mutaMenuClosed = (ms) => {
+      body.classList.remove("is-switcher-open")
+      body.classList.add("is-menu-closing")
+      win.clearTimeout(this.menuClosing)
+      this.menuClosing = win.setTimeout(() => body.classList.remove("is-menu-closing"), ms)
+    }
+    return { el, title, label, name }
+  }
+
+  /**
+   * The bottom bar's menu: the name's button grows into it, a small window of
+   * its own over the preview (pip-main.js's openMenu()), centred on the
+   * button so it straddles the window's bottom edge, over macOS's menu
+   * material. It closes when the cursor leaves it, on a click elsewhere, or
+   * on a pick.
+   */
+  async openMenu() {
+    const sw = this.ui && this.ui.switcher
+    if (!sw || !this.pip) return
+    const doc = sw.el.ownerDocument
+    const body = doc.body
+    const win = doc.defaultView
+    win.clearTimeout(this.menuClosing)
+    body.classList.remove("is-menu-closing")
+    body.classList.add("is-switcher-open")
+    const ask = (this.menuAsk = (this.menuAsk || 0) + 1)
+    const items = await this.roadmap()
+    // Closed again while the list was being read.
+    if (ask !== this.menuAsk || !this.pip) {
+      if (ask !== this.menuAsk && !this.menuShown) body.classList.remove("is-switcher-open")
+      return
+    }
+    this.menuShown = true
+    const current = this.leaf && this.leaf.view.file
+    const b = sw.title.getBoundingClientRect()
+    this.pip.openMenu({
+      button: { x: b.left, y: b.top, width: b.width, height: b.height },
+      items: items.map((item) => ({ group: item.group, name: item.file.basename, depth: item.depth || 0, current: item.file === current })),
+      name: sw.name.getText(),
+      font: win.getComputedStyle(sw.title).fontFamily,
+      dark: !body.classList.contains("theme-light") || body.classList.contains("is-docked"),
+      darkness: this.settings.darkness,
+      reduceMotion: reduceMotion(),
+    })
+  }
+
+  /** Shrinks the menu back into its button (at once with now). */
+  closeMenu(now = false) {
+    const body = this.ui && this.ui.switcher.el.ownerDocument.body
+    if (!body || !body.classList.contains("is-switcher-open")) return
+    this.menuAsk = (this.menuAsk || 0) + 1
+    const shown = this.menuShown
+    this.menuShown = false
+    // Not asked of pip-main.js yet (the list still being read): it just doesn't open.
+    if (!shown || !this.pip) body.classList.remove("is-switcher-open")
+    else this.pip.closeMenu(now)
   }
 
   async updateSwitcher(file) {
@@ -444,46 +1996,7 @@ module.exports = class extends Plugin {
     const index = items.findIndex((i) => i.file === file)
     const item = items[index]
     this.ui.switcher.name.setText(file.basename)
-    this.ui.switcher.where.setText(item ? `${index + 1}/${items.length}` : "")
     this.ui.switcher.el.toggleClass("is-orphan", !item)
-    if (this.ui.switcher.el.ownerDocument.body.classList.contains("is-switcher-open"))
-      this.fillSwitcher()
-  }
-
-  /** The whole roadmap, grouped by phase and area, scrolled to the current feature. */
-  async fillSwitcher() {
-    const { list } = this.ui.switcher
-    const items = await this.roadmap()
-    const current = this.leaf && this.leaf.view.file
-    list.empty()
-    let group = ""
-    let currentEl = null
-    items.forEach((item, index) => {
-      const heading = item.group
-      if (heading !== group) {
-        group = heading
-        list.createDiv({ cls: "muta-switcher-group", text: heading })
-      }
-      const row = list.createDiv({
-        cls: "muta-switcher-item",
-        text: item.file.basename,
-      })
-      if (item.depth) row.addClass("is-sub")
-      if (item.file === current) {
-        row.addClass("is-current")
-        currentEl = row
-      }
-      row.addEventListener("click", () => {
-        list.ownerDocument.body.classList.remove("is-switcher-open")
-        this.go(index)
-      })
-    })
-    // Centred once the list has grown to its full height.
-    const center = () => {
-      if (currentEl) list.scrollTop = currentEl.offsetTop - (list.clientHeight - currentEl.offsetHeight) / 2
-    }
-    center()
-    list.ownerDocument.defaultView.setTimeout(center, 360)
   }
 
   /** The previous (-1) or next (1) feature in roadmap order; its name and page slide in from that side. */
@@ -493,7 +2006,7 @@ module.exports = class extends Plugin {
     const index = items.findIndex((i) => i.file === current)
     if (index < 0) return items.length && this.go(0)
     const target = (index + delta + items.length) % items.length
-    this.slideName(delta, () => this.setName(items[target].file, target, items.length))
+    this.slideName(delta, () => this.setName(items[target].file))
     this.go(target, delta, "x")
   }
 
@@ -504,10 +2017,9 @@ module.exports = class extends Plugin {
     this.schedule(items[index].file, direction || (index >= from ? 1 : -1), axis)
   }
 
-  setName(file, index, total) {
+  setName(file) {
     if (!this.ui) return
     this.ui.switcher.name.setText(file.basename)
-    this.ui.switcher.where.setText(index >= 0 ? `${index + 1}/${total}` : "")
   }
 
   /**
@@ -809,17 +2321,24 @@ module.exports = class extends Plugin {
     const copy = page.cloneNode(true)
     copy.classList.add("muta-old")
     copy.setAttribute("aria-hidden", "true")
+    // Hidden until the new page is in: on top of the old page it's a copy of,
+    // its see-through backgrounds (callouts, properties) would double up and
+    // flash brighter while the new page loads.
+    copy.style.visibility = "hidden"
     content.appendChild(copy)
     copy.scrollTop = page.scrollTop
     return copy
   }
 
   /**
-   * Switching pages: the old one drifts away and fades out with a slight
-   * blur while the new one slides into place and sharpens: upward for a link
-   * below the last one and downward for one above, sideways when stepping
-   * through the roadmap (opacity, transform and
-   * filter only, on the compositor).
+   * Switching pages. Hovering: the old one drifts away and fades out with a
+   * slight blur while the new one slides into place and sharpens, upward for
+   * a link below the last one and downward for one above. Stepping through
+   * the roadmap (arrows, swipes): the pages slide side by side, solid all the
+   * way, like turning a page, so neither ever shows through the other (a
+   * crossfade there doubled the text and dimmed it, which read as a blink).
+   * Transform, opacity and filter only, on the compositor; started before the
+   * new page is first drawn, so it never shows in place for a frame first.
    */
   crossfade(old, direction = 1, axis = "y") {
     const page = this.leaf && this.leaf.view.containerEl.querySelector(
@@ -829,50 +2348,69 @@ module.exports = class extends Plugin {
       if (old) old.remove()
       return
     }
-    // Stepping through the roadmap (arrows, swipes): the pages slide sideways
-    // together, like turning pages, on transform and opacity alone so it
-    // stays smooth. Hovering: up and down, with a soft blur.
-    const sideways = axis === "x"
-    const t = sideways ? SWITCH.sideways : SWITCH
-    const move = (px) => (sideways ? `translateX(${px}px)` : `translateY(${px}px)`)
-    const shift = t.shift * direction
-    const blur = (px) => (sideways ? "none" : `blur(${px}px)`)
-    const raf = this.leaf.view.containerEl.win || window
-    raf.requestAnimationFrame(() => {
-      page.getAnimations().forEach((a) => a.cancel())
-      page.animate(
-        [
-          { opacity: 0, transform: move(shift), filter: blur(SWITCH.blur) },
-          { opacity: 1, transform: "none", filter: blur(0) },
-        ],
-        { duration: t.in, easing: t.ease }
-      )
-      if (!old) return
+    page.getAnimations().forEach((a) => a.cancel())
+    if (old) old.style.visibility = ""
+    const done = () => old && old.remove()
+    if (axis === "x") {
+      const t = SWITCH.sideways
+      const width = page.getBoundingClientRect().width + t.gap
+      const options = { duration: t.duration, easing: t.ease }
+      page.animate([{ transform: `translateX(${direction * width}px)` }, { transform: "none" }], {
+        ...options,
+        fill: "backwards",
+      })
+      if (old)
+        old
+          .animate([{ transform: "none" }, { transform: `translateX(${-direction * width}px)` }], { ...options, fill: "forwards" })
+          .finished.then(done, done)
+      return
+    }
+    const shift = SWITCH.shift * direction
+    page.animate(
+      [
+        { opacity: 0, transform: `translateY(${shift}px)`, filter: `blur(${SWITCH.blur}px)` },
+        { opacity: 1, transform: "none", filter: "blur(0px)" },
+      ],
+      { duration: SWITCH.in, easing: SWITCH.ease, fill: "backwards" }
+    )
+    if (old)
       old
         .animate(
           [
-            { opacity: 1, transform: "none", filter: blur(0) },
-            { opacity: 0, transform: move(-shift), filter: blur(SWITCH.blur) },
+            { opacity: 1, transform: "none", filter: "blur(0px)" },
+            { opacity: 0, transform: `translateY(${-shift}px)`, filter: `blur(${SWITCH.blur}px)` },
           ],
-          { duration: t.out, easing: t.ease, fill: "forwards" }
+          { duration: SWITCH.out, easing: SWITCH.ease, fill: "forwards" }
         )
-        .finished.then(() => old.remove(), () => old.remove())
-    })
+        .finished.then(done, done)
   }
 
+  /**
+   * Opens the window: an Obsidian popout, kept invisible until it's been
+   * made Muta's (placed, glass, its page in; reveal()), so it never shows as
+   * a plain Obsidian window. Says whether it opened.
+   */
   async openWindow() {
     const { BrowserWindow, getCurrentWindow } = remote()
     const main = getCurrentWindow()
+    const dir = this.pluginDir()
+    // Before the window exists: a BRAT install may still be fetching them.
+    await this.ensureNatives()
     const before = new Set(BrowserWindow.getAllWindows().map((w) => w.id))
     this.leaf = this.app.workspace.openPopoutLeaf({ size: SIZE })
+    // Its window can take a while on a cold start.
     let win = null
-    for (let i = 0; i < 20 && !win; i++) {
+    for (let i = 0; i < WINDOW_WAIT_MS / 25 && !win; i++) {
       win = BrowserWindow.getAllWindows().find((w) => !before.has(w.id))
       if (!win) await sleep(25)
     }
-    if (!win) return
-    const dir = this.pluginDir()
-    await this.ensureNatives()
+    if (!win) {
+      // Never came: the leaf goes too, rather than a plain popout left behind.
+      this.closeWindow()
+      return false
+    }
+    win.setOpacity(0)
+    this.hidden = win
     const pipMain = remote().require(`${dir}/pip-load.js`).load(`${dir}/pip-main.js`)
 
     const start = pipMain.placement({
@@ -897,11 +2435,16 @@ module.exports = class extends Plugin {
       dir,
       glass: this.glassOptions(),
       swipes: this.settings.swipeToMove,
-      state: { bounds: this.settings.bounds, tucked: this.settings.tucked },
+      state: {
+        bounds: this.settings.bounds,
+        tucked: this.settings.tucked,
+        notched: this.settings.notched,
+      },
       // Where it was put: keep it, and show the handle if it's tucked.
       onSettle: (state) => {
         this.settings.bounds = state.bounds
         this.settings.tucked = state.tucked
+        this.settings.notched = state.notched
         this.showTucked()
         this.saveData(this.settings)
       },
@@ -913,20 +2456,44 @@ module.exports = class extends Plugin {
     this.win = win
     // Keep working where you were: the new windows don't take focus.
     main.focus()
+    return true
+  }
+
+  /** The window, once its first page is in and drawn, shows (openWindow()). */
+  reveal() {
+    const win = this.hidden
+    if (!win || win !== this.win) return
+    this.hidden = null
+    const raf = (this.leaf && this.leaf.view.containerEl.win) || window
+    raf.requestAnimationFrame(() => raf.requestAnimationFrame(() => alive(win) && win.setOpacity(1)))
   }
 
   pluginDir() {
     return `${this.app.vault.adapter.getBasePath()}/${this.manifest.dir}`
   }
 
+  /** The glass's options: its look follows Obsidian's light or dark theme. */
   glassOptions() {
-    return this.settings.glass ? { ...GLASS, clear: this.settings.glassStyle === "clear" } : null
+    if (!this.settings.glass) return null
+    const dark = !document.body.classList.contains("theme-light")
+    return { ...GLASS, dark, clear: this.settings.glassStyle === "clear" }
   }
 
   /** Puts changed settings into effect on an open window. */
   applySettings() {
     const doc = this.leaf && this.leaf.view.containerEl.ownerDocument
-    if (doc && doc !== document) doc.body.style.setProperty("--muta-darkness", String(this.settings.darkness))
+    if (doc && doc !== document) {
+      doc.body.style.setProperty("--muta-darkness", String(this.settings.darkness))
+      // Docked at the notch it stays dark (pip-main.js), whatever the theme
+      // says; it notes whether Obsidian is light, to go back to when it leaves.
+      const body = doc.body
+      if (body.classList.contains("is-docked")) {
+        if (document.body.classList.contains("theme-light")) {
+          body.classList.replace("theme-light", "theme-dark")
+          body.dataset.mutaLight = "true"
+        } else delete body.dataset.mutaLight
+      }
+    }
     if (this.isOpen()) {
       this.win.setVisibleOnAllWorkspaces(this.settings.allSpaces, {
         visibleOnFullScreen: this.settings.allSpaces,
@@ -937,6 +2504,8 @@ module.exports = class extends Plugin {
         this.pip.setSwipes(this.settings.swipeToMove)
       }
     }
+    if (this.settings.agentIndicator) this.agents.start()
+    else this.agents.stop()
     this.markCurrent(this.isOpen() ? this.leaf.view.file : null)
   }
 
@@ -1064,6 +2633,123 @@ module.exports = class extends Plugin {
   }
 
   /**
+   * Muta's own menu, in the top bar's right corner (beside edit and More
+   * options, docked at the notch): sending the note to an agent, changing
+   * vault and Muta's settings (menuItems()).
+   */
+  addMenuButton() {
+    const view = this.leaf && this.leaf.view
+    if (!view || !view.addAction || view.mutaMenu) return
+    view.mutaMenu = view.addAction("sliders-horizontal", "Muta", () => this.openMutaMenu(view.mutaMenu))
+    view.mutaMenu.addClass("muta-menu")
+    // In the corner, after close.
+    if (view.actionsEl) view.actionsEl.appendChild(view.mutaMenu)
+  }
+
+  /** Opens Muta's menu at its button. */
+  openMutaMenu(button) {
+    const menu = new Menu()
+    const fill = (menu, items) => {
+      for (const item of items) {
+        if (item.separator) {
+          menu.addSeparator()
+          continue
+        }
+        menu.addItem((i) => {
+          i.setTitle(item.title)
+          if (item.icon) i.setIcon(item.icon)
+          if (item.checked) i.setChecked(true)
+          if (item.disabled) i.setDisabled(true)
+          if (item.submenu) fill(i.setSubmenu(), item.submenu)
+          else if (item.action) i.onClick(() => this.runMenuAction(item.action))
+        })
+      }
+    }
+    fill(menu, menuItems(this.agents.watched(), this.vaults()))
+    const r = button.getBoundingClientRect()
+    menu.showAtPosition({ x: r.left, y: r.bottom + 4 }, button.ownerDocument)
+  }
+
+  /** Obsidian's vaults, as its own vault switcher lists them: [{ name, path, current }]. */
+  vaults() {
+    try {
+      const ipc = window.electron.ipcRenderer
+      const current = ipc.sendSync("vault").path
+      return Object.values(ipc.sendSync("vault-list") || {}).map((v) => ({
+        name: require("path").basename(v.path),
+        path: v.path,
+        current: v.path === current,
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  /** Switches to the vault at path in this window, as Obsidian's own switcher does: it opens there, and this one closes. */
+  openVault(path) {
+    const ipc = window.electron.ipcRenderer
+    const opened = ipc.sendSync("vault-open", path, false)
+    if (opened === true) window.close()
+    else new Notice(`Muta: couldn't open that vault${typeof opened === "string" ? ` (${opened})` : ""}`)
+  }
+
+  /** Does what an item of Muta's menu says (menuItems()). */
+  runMenuAction(action) {
+    if (action.send) this.sendToAgent(action.send)
+    else if (action.vault) this.openVault(action.vault)
+    else if (action.command) this.app.commands.executeCommandById(action.command)
+    else if (action.settings) {
+      this.app.setting.open()
+      this.app.setting.openTabById(this.manifest.id)
+    }
+  }
+
+  /** Changes setting key to value, saves it and applies it. */
+  async saveSetting(key, value) {
+    this.settings[key] = value
+    await this.saveData(this.settings)
+    this.applySettings()
+    if (key === "agentLinkedProjects") this.agents.poll()
+  }
+
+  /**
+   * Starts agent kind on the note on show, in a new Terminal window, in the
+   * note's project (the git repository its file is in, through any symlinks,
+   * else the vault): the note, with where it is, as the first prompt. The
+   * session is the agent's own, to carry on in the terminal.
+   */
+  async sendToAgent(kind) {
+    const file = this.leaf && this.leaf.view.file
+    if (!file) return
+    const fs = require("fs")
+    const path = require("path")
+    const base = this.app.vault.adapter.getBasePath()
+    let real = path.join(base, file.path)
+    try {
+      real = fs.realpathSync(real)
+    } catch {}
+    const dir = gitRoot(path.dirname(real)) || base
+    const rel = path.relative(dir, real)
+    const prompt = agentPrompt(rel.startsWith("..") ? real : rel)
+    const prompts = path.join(require("os").homedir(), MUTA_DIR, "prompts")
+    fs.mkdirSync(prompts, { recursive: true })
+    // Earlier ones, read by their agents long since: gone.
+    for (const name of fs.readdirSync(prompts))
+      try {
+        const old = path.join(prompts, name)
+        if (Date.now() - fs.statSync(old).mtimeMs > 86400000) fs.rmSync(old, { force: true })
+      } catch {}
+    const promptFile = path.join(prompts, `${Date.now()}-${kind}.md`)
+    fs.writeFileSync(promptFile, prompt)
+    const command = `cd ${shellQuote(dir)} && ${AGENT_LAUNCH[kind]} "$(cat ${shellQuote(promptFile)})"`
+    const script = `tell application "Terminal"\nactivate\ndo script ${appleQuote(command)}\nend tell`
+    require("child_process").execFile("/usr/bin/osascript", ["-e", script], (error) => {
+      if (error) new Notice(`Muta: couldn't open Terminal (${error.message})`)
+    })
+    new Notice(`Muta: sent "${file.basename}" to ${AGENT_NAMES[kind]}`)
+  }
+
+  /**
    * A close button in the top bar's right corner (the next hovered link opens
    * the window again), and the page's menu moved to its left corner.
    */
@@ -1124,6 +2810,9 @@ module.exports = class extends Plugin {
     let settled = false // let go of a pull: the momentum that follows mustn't pull again
     let held = false // this gesture was cancelled for a pull, so it can't scroll the page natively
     let lastWheel = 0
+    let speed = 0 // how fast the page is scrolling (px/ms, smoothed), for a flick's bounce
+    let bouncing = null // a flick's bounce off the end, and when it started
+    let bouncedAt = 0
     let timer = 0
     let frame = 0
     let last = 0
@@ -1133,8 +2822,17 @@ module.exports = class extends Plugin {
       return page && page.querySelector(".markdown-preview-sizer")
     }
     const target = () => Math.sign(raw) * rubberBand(Math.abs(raw), OVERSCROLL_MAX)
+    // The page fades a little the further it's pulled, as if pulled away from you.
+    // Eased (fast at first, then gentler), so it reads as a gradual fade.
+    const fade = (px) => {
+      const t = Math.min(Math.abs(px) / OVERSCROLL_MAX, 1)
+      return `${1 - OVERSCROLL_FADE * (1 - (1 - t) * (1 - t))}`
+    }
     const draw = () => {
-      if (el) el.style.transform = Math.abs(shown) > 0.05 ? `translateY(${shown}px)` : ""
+      if (!el) return
+      const out = Math.abs(shown) > 0.05
+      el.style.transform = out ? `translateY(${shown}px)` : ""
+      el.style.opacity = out ? fade(shown) : ""
     }
     const glide = (now) => {
       frame = 0
@@ -1161,10 +2859,18 @@ module.exports = class extends Plugin {
       shown = 0
       draw()
       if (!el || !from || reduceMotion() || (quick && Math.abs(from) < 2)) return
-      el.animate([{ transform: `translateY(${from}px)` }, { transform: "none" }], {
+      el.animate([{ transform: `translateY(${from}px)`, opacity: fade(from) }, { transform: "none", opacity: 1 }], {
         duration: 520,
         easing: "cubic-bezier(0.32, 0.72, 0, 1)",
       })
+    }
+    // A flick's bounce off the end (bouncePath()), drawn as keyframes, fading as it goes out.
+    const overshoot = (v) => {
+      const { points, duration } = bouncePath(v)
+      const frames = points.map(({ x, offset }) => ({ transform: `translateY(${x.toFixed(2)}px)`, opacity: fade(x), offset }))
+      frames[frames.length - 1] = { transform: "none", opacity: 1, offset: 1 }
+      bouncing = el.animate(frames, { duration, easing: "linear" })
+      bouncedAt = performance.now()
     }
     this.onGesture((phase) => {
       phases = true
@@ -1173,6 +2879,16 @@ module.exports = class extends Plugin {
       if (phase === "began") {
         settled = false
         win.clearTimeout(timer)
+        // A new swipe's touch-down arriving just after its first scrolls set
+        // off a bounce (it comes the long way, through the main process): not
+        // momentum after all, so the bounce becomes a pull from where it's got to.
+        if (bouncing && performance.now() - bouncedAt < TOUCH_WAIT_MS && el) {
+          const x = new DOMMatrix(win.getComputedStyle(el).transform).m42
+          bouncing.cancel()
+          shown = raw = x
+          draw()
+        }
+        bouncing = null
       }
       if (lifted) {
         // macOS keeps sending the swipe's momentum after the fingers lift;
@@ -1198,8 +2914,24 @@ module.exports = class extends Plugin {
         // left to scroll natively would be stuck.)
         const now = performance.now()
         if (!event.cancelable || now - lastWheel > HELD_GAP_MS) held = false
+        // The scroll's speed, from the time since the last one (wheel events come once a frame).
+        const gap = Math.min(Math.max(now - lastWheel, 4), 40)
+        speed = now - lastWheel > HELD_GAP_MS ? dy / 16 : speed * 0.4 + (dy / gap) * 0.6
         lastWheel = now
         if (!raw && !((atTop && dy < 0) || (atBottom && dy > 0))) {
+          // A flick's momentum about to reach the end with this scroll: the
+          // bounce starts now, as the page gets there, not a frame after it
+          // has stopped (that frame standing still was the delay).
+          const reaching = dy < 0 ? page.scrollTop + dy <= 0 : page.scrollTop + page.clientHeight + dy >= page.scrollHeight - 1
+          if (reaching && lifted && phases && !settled && !held) {
+            settled = true
+            el = sizer()
+            if (el && !reduceMotion()) {
+              el.getAnimations().forEach((x) => x.cancel())
+              overshoot(-speed)
+            }
+            return
+          }
           if (held) {
             event.preventDefault()
             page.scrollTop += dy
@@ -1215,20 +2947,11 @@ module.exports = class extends Plugin {
         }
         if (lifted && !raw) {
           // A flick's momentum running into the end: the page carries on past
-          // it as far as its speed takes it and springs straight back, as
-          // macOS pages do, and the rest of the momentum is ignored (holding
-          // the page out until the momentum ran out was the pause).
+          // it at once, at the speed it had, and eases back (overshoot()); the
+          // rest of the momentum is ignored. If this turns out to be a new
+          // swipe whose touch-down is late, the bounce becomes a pull (above).
           settled = true
-          if (!el || reduceMotion()) return
-          const past = -Math.sign(dy) * Math.min(Math.abs(dy) * BOUNCE_PER_PX, OVERSCROLL_MAX * 0.6)
-          el.animate(
-            [
-              { transform: "none", easing: "cubic-bezier(0.25, 0.8, 0.4, 1)" },
-              { transform: `translateY(${past}px)`, offset: 0.3, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
-              { transform: "none" },
-            ],
-            { duration: BOUNCE_MS }
-          )
+          if (el && !reduceMotion()) overshoot(-speed)
           return
         }
         const next = raw - dy
@@ -1337,18 +3060,29 @@ module.exports = class extends Plugin {
     const edge = (cls, near, opens, openUntil) =>
       body.classList.toggle(cls, near < (body.classList.contains(cls) ? openUntil : opens))
     doc.addEventListener("mousemove", (event) => {
-      edge("is-near-top", event.clientY, EDGES.top[0], EDGES.top[1])
-      edge("is-near-bottom", win.innerHeight - event.clientY, EDGES.bottom[0], EDGES.bottom[1])
-      edge("is-near-right", win.innerWidth - event.clientX, EDGES.right[0], EDGES.right[1])
+      // Measured from the page's own edges: docked at the notch, it sits inside
+      // the window, below the part above the screen and in from the shoulders.
+      const r = body.getBoundingClientRect()
+      const top = event.clientY - r.top
+      // Docked, the top bar only opens once the cursor has been into the
+      // window, not on its way down from the notch.
+      if (body.classList.contains("is-docked")) {
+        if (top > DOCKED_ARM) body.classList.add("is-armed")
+        if (!body.classList.contains("is-armed")) body.classList.remove("is-near-top")
+        else edge("is-near-top", top, EDGES.top[0], EDGES.top[1])
+      } else edge("is-near-top", top, EDGES.top[0], EDGES.top[1])
+      edge("is-near-bottom", r.bottom - event.clientY, EDGES.bottom[0], EDGES.bottom[1])
+      edge("is-near-right", r.right - event.clientX, EDGES.right[0], EDGES.right[1])
     })
     doc.documentElement.addEventListener("mouseleave", () => {
       body.classList.remove(
+        "is-armed",
         "is-near-top",
         "is-near-bottom",
         "is-near-right",
-        "is-switcher-open",
         "is-rail-open"
       )
+      // Not the menu: it's its own window, so going into it leaves this one.
     })
   }
 
@@ -1484,6 +3218,7 @@ module.exports = class extends Plugin {
   }
 
   closeWindow() {
+    this.hidden = null
     if (this.pip) this.pip.dispose()
     this.pip = null
     if (this.leaf && this.leaf.view && this.leaf.view.containerEl.isConnected)
@@ -1505,11 +3240,7 @@ class MutaSettings extends PluginSettingTab {
   display() {
     const { containerEl } = this
     const plugin = this.plugin
-    const save = async (key, value) => {
-      plugin.settings[key] = value
-      await plugin.saveData(plugin.settings)
-      plugin.applySettings()
-    }
+    const save = (key, value) => plugin.saveSetting(key, value)
     containerEl.empty()
 
     new SettingGroup(containerEl)
@@ -1554,6 +3285,17 @@ class MutaSettings extends PluginSettingTab {
       .setHeading("Behaviour")
       .addSetting((s) =>
         s
+          .setName("Hold a key to preview")
+          .setDesc("Hovering a link opens the window only while this key is held, so it doesn't open by accident. Pressed while over a link, it opens then.")
+          .addDropdown((d) =>
+            d
+              .addOptions(HOVER_KEYS)
+              .setValue(plugin.settings.hoverKey)
+              .onChange((v) => save("hoverKey", v))
+          )
+      )
+      .addSetting((s) =>
+        s
           .setName("Show on every Space")
           .setDesc("The window stays in the same place on every Space and over full-screen apps.")
           .addToggle((t) => t.setValue(plugin.settings.allSpaces).onChange((v) => save("allSpaces", v)))
@@ -1569,6 +3311,59 @@ class MutaSettings extends PluginSettingTab {
           .setName("Overscroll")
           .setDesc("Pages pull past their top and bottom and spring back.")
           .addToggle((t) => t.setValue(plugin.settings.overscroll).onChange((v) => save("overscroll", v)))
+      )
+
+    const ai = new SettingGroup(containerEl)
+      .setHeading("AI (experimental)")
+      .addSetting((s) =>
+        s
+          .setName("Show when an agent is working")
+          .setDesc(
+            "Experimental. A beam runs round the page's edge while a local agent is working in this vault. " +
+              "Turn on below each agent to watch: it tells Muta what it's doing through its hooks."
+          )
+          .addToggle((t) => t.setValue(plugin.settings.agentIndicator).onChange((v) => save("agentIndicator", v)))
+      )
+      .addSetting((s) =>
+        s
+          .setName("Watch agents edit")
+          .setDesc(
+            "Experimental. On the note in the window, what an agent is about to replace is tinted in its colour, " +
+              "and the new text types in behind a cursor in its colour, the page scrolling to it."
+          )
+          .addToggle((t) => t.setValue(plugin.settings.agentEditView).onChange((v) => save("agentEditView", v)))
+      )
+      .addSetting((s) =>
+        s
+          .setName("Agents in linked projects")
+          .setDesc(
+            "Also count agents working anywhere in a project the vault links into: the git repository holding a " +
+              "folder the vault links to, though they edit no notes."
+          )
+          .addToggle((t) => t.setValue(plugin.settings.agentLinkedProjects).onChange((v) => save("agentLinkedProjects", v)))
+      )
+
+    for (const kind of AGENTS)
+      ai.addSetting((s) =>
+        s
+          .setName(AGENT_NAMES[kind])
+          .setDesc(AGENT_HOOKS_SAY[kind])
+          .addToggle((t) =>
+            t.setValue(plugin.agents.installed(kind)).onChange((v) => {
+              // Setting it back after a failure isn't another change to make.
+              if (t.reverting) return
+              try {
+                plugin.agents.setHooks(kind, v)
+                new Notice(v ? `Muta: ${AGENT_NAMES[kind]}'s hooks added.` : `Muta: ${AGENT_NAMES[kind]}'s hooks taken out.`)
+                plugin.agents.poll()
+              } catch (error) {
+                new Notice(`Muta: ${error.message}`)
+                t.reverting = true
+                t.setValue(!v)
+                t.reverting = false
+              }
+            })
+          )
       )
 
     new SettingGroup(containerEl)
@@ -1592,4 +3387,38 @@ class MutaSettings extends PluginSettingTab {
           )
       )
   }
+}
+
+// For the tests (test/): the parts that don't need a window.
+module.exports.testing = {
+  AgentWatch,
+  AGENTS,
+  agentEvent,
+  patchEdits,
+  hookScript,
+  withHookGroups,
+  withCursorHooks,
+  withAntigravityHooks,
+  CLAUDE_HOOKS,
+  CODEX_HOOKS,
+  HOOK_MARK,
+  CURSOR_HOOK_MARK,
+  OPENCODE_PLUGIN,
+  RUNNING_MIN,
+  bouncePath,
+  rubberBand,
+  within,
+  BOUNCE_MAX,
+  changedLines,
+  blocksWith,
+  innermost,
+  editLines,
+  landed,
+  keysOutline,
+  agentPrompt,
+  menuItems,
+  gitRoot,
+  shellQuote,
+  appleQuote,
+  AGENT_LAUNCH,
 }

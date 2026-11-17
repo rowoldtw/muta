@@ -24,6 +24,10 @@ An Obsidian plugin for macOS, plain JavaScript with no build step, plus two nati
 - **Public build:** other vaults (the Amarula desktop repo) run the latest GitHub release, not this checkout.
 - Settings and window position live in each plugin folder's `data.json`, so every vault linked to the repo shares the repo's one.
 
+## Tests
+
+`bun test` runs `test/`: the parts that don't need a window, outside Obsidian and Electron (`test/setup.js` stands in for their modules). Agent detection is tested against agents' hook events in a temporary home folder (real ones from a logged run of each agent in `test/fixtures`; log a new agent's the same way before supporting it), the overscroll bounce's curve (`bouncePath()`), and the bottom bar menu's placement (`menuBounds()`) and opening and closing. CI runs them. Prefer a test here over checking something on the user's screen; add one with each fix to these parts, exporting what it needs through `module.exports.testing` (main.js) or `exports` (pip-main.js).
+
 ## Working style
 
 - Branches: work on `dev` (or a branch off it); `main` holds what's released. Before resetting a branch, save it as `backup-<name>`.
@@ -36,7 +40,7 @@ An Obsidian plugin for macOS, plain JavaScript with no build step, plus two nati
 1. Bump `version` in `manifest.json` and add it to `versions.json`.
 2. Merge `dev` into `main`, tag that commit with the same version (`git tag 0.2.0`) and push `main` and the tag.
 
-`.github/workflows/release.yml` builds the native parts for Apple Silicon and Intel, writes their SHA-256s into `main.js` (replacing the `__…_SHA256__` placeholders) and publishes the release. Its notes are the `feat:` and `fix:` commits since the previous tag, with their bodies (`scripts/release-notes.sh <tag>` previews them). BRAT users get it on their next Obsidian start.
+`.github/workflows/release.yml` builds the native parts for Apple Silicon and Intel, writes their SHA-256s into `main.js` (replacing the `__…_SHA256__` placeholders) and publishes the release. Its notes are the `feat:` and `fix:` commits since the previous tag, with their bodies, or `releases/<tag>.md` when there is one (write one when the commits tell a muddled story, as 0.2.0's did); `scripts/release-notes.sh <tag>` previews them. BRAT users get it on their next Obsidian start.
 
 ## Features
 
