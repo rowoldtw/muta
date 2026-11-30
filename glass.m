@@ -17,8 +17,16 @@
 //   glass.preventActivation(win.getNativeWindowHandle())
 //   glass.fade(win.getNativeWindowHandle(), alpha, seconds)
 //   glass.allowAboveMenuBar(win.getNativeWindowHandle())
-//   glass.shape(win.getNativeWindowHandle(), { left, right, bottom, shoulder, radius, lift, x1, y1, x2, y2 }, seconds)
+//   glass.shape(win.getNativeWindowHandle(), { left, right, bottom, shoulder, radius, lift, drop, x1, y1, x2, y2 }, seconds)
 //   glass.notches() → [{ x, y, width, height }], in Electron's screen coordinates
+//   glass.blackMenuBars() → the display IDs where Rooibos's black menu bar is
+//     showing, as Rooibos announces them (none when it isn't running)
+//   glass.blackMenuBarsChange() → { at, response }: when they last changed
+//     (CACurrentMediaTime()) and the spring the bar slides on
+//   glass.haptic() → a tap on the trackpad (while a finger is on it)
+// shape()'s tintSolid, black and blackSeconds draw the docked tint under the
+// same mask (see setTint()); springResponse and springBegin morph on the
+// bar's spring instead of the curve.
 //   glass.panel(win.getNativeWindowHandle(), { show, x, y, width, height, radius,
 //               fromX, fromY, fromWidth, fromHeight, fromRadius, seconds, x1, y1, x2, y2, material, dark,
 //               glass, clear, tint, circular })
@@ -89,22 +97,25 @@ static napi_value result(napi_env env, bool ok) {
 
 // The shape of a window hanging from the top of the screen like the notch:
 // from the top of the screen, lift down the window (nothing above it, where
-// another display may be), concave shoulders of radius s into sides at left
-// and right, down to bottom, with corners of radius b. Measured from the window's top left, like pip-main.js's
+// another display may be), straight down drop (a black menu bar's height, or
+// 0), concave shoulders of radius s into sides at left and right, down to
+// bottom, with corners of radius b. Measured from the window's top left, like pip-main.js's
 // hangingPath(), and drawn in a layer of height h (y up).
-static CGPathRef hangingPath(CGFloat left, CGFloat right, CGFloat bottom, CGFloat s, CGFloat b, CGFloat lift, CGFloat h) {
+static CGPathRef hangingPath(CGFloat left, CGFloat right, CGFloat bottom, CGFloat s, CGFloat b, CGFloat lift, CGFloat drop, CGFloat h) {
   const CGFloat k = 0.5523;  // quarter circles as Béziers
+  const CGFloat top = lift + drop;
   CGMutablePathRef p = CGPathCreateMutable();
 #define P(x, y) (x), h - (y)
   CGPathMoveToPoint(p, NULL, P(left - s, lift));
   CGPathAddLineToPoint(p, NULL, P(right + s, lift));
-  CGPathAddCurveToPoint(p, NULL, P(right + s - s * k, lift), P(right, lift + s - s * k), P(right, lift + s));
+  CGPathAddLineToPoint(p, NULL, P(right + s, top));
+  CGPathAddCurveToPoint(p, NULL, P(right + s - s * k, top), P(right, top + s - s * k), P(right, top + s));
   CGPathAddLineToPoint(p, NULL, P(right, bottom - b));
   CGPathAddCurveToPoint(p, NULL, P(right, bottom - b + b * k), P(right - b + b * k, bottom), P(right - b, bottom));
   CGPathAddLineToPoint(p, NULL, P(left + b, bottom));
   CGPathAddCurveToPoint(p, NULL, P(left + b - b * k, bottom), P(left, bottom - b + b * k), P(left, bottom - b));
-  CGPathAddLineToPoint(p, NULL, P(left, lift + s));
-  CGPathAddCurveToPoint(p, NULL, P(left, lift + s - s * k), P(left - s + s * k, lift), P(left - s, lift));
+  CGPathAddLineToPoint(p, NULL, P(left, top + s));
+  CGPathAddCurveToPoint(p, NULL, P(left, top + s - s * k), P(left - s + s * k, top), P(left - s, top));
 #undef P
   CGPathCloseSubpath(p);
   return p;
@@ -144,8 +155,31 @@ static CAShapeLayer* rimLine(CALayer* layer, NSRect bounds) {
   return (CAShapeLayer*)rim.mask;
 }
 
-static void morphPath(CAShapeLayer* shape, CGPathRef path, double seconds, CAMediaTimingFunction* curve) {
-  if (seconds > 0) {
+// The drop's spring, when the shape follows a black menu bar sliding: the
+// bar's own (critically damped, this response), started when the bar
+// started (a CACurrentMediaTime(), which every app shares), so the two
+// move together however late the news arrived. 0: no spring.
+typedef struct {
+  double response;
+  double begin;
+} Spring;
+
+static void morphPath(CAShapeLayer* shape, CGPathRef path, double seconds, CAMediaTimingFunction* curve, Spring spring) {
+  double late = spring.begin > 0 ? CACurrentMediaTime() - spring.begin : 0;
+  if (spring.response > 0 && late < 1) {
+    double omega = 2 * M_PI / spring.response;
+    CASpringAnimation* morph = [CASpringAnimation animationWithKeyPath:@"path"];
+    morph.fromValue = (__bridge id)(shape.presentationLayer ? shape.presentationLayer.path : shape.path);
+    morph.toValue = (__bridge id)path;
+    morph.mass = 1;
+    morph.stiffness = omega * omega;
+    morph.damping = 2 * omega;
+    morph.initialVelocity = 0;
+    morph.duration = morph.settlingDuration;
+    if (late > 0) morph.beginTime = [shape convertTime:spring.begin fromLayer:nil];
+    morph.fillMode = kCAFillModeBackwards;
+    [shape addAnimation:morph forKey:@"path"];
+  } else if (seconds > 0) {
     CABasicAnimation* morph = [CABasicAnimation animationWithKeyPath:@"path"];
     morph.fromValue = (__bridge id)(shape.presentationLayer ? shape.presentationLayer.path : shape.path);
     morph.toValue = (__bridge id)path;
@@ -159,9 +193,79 @@ static void morphPath(CAShapeLayer* shape, CGPathRef path, double seconds, CAMed
   [CATransaction commit];
 }
 
+static NSString* const kTint = @"muta-tint";
+static NSString* const kBlack = @"muta-black";
+
+static CALayer* named(CALayer* layer, NSString* name) {
+  for (CALayer* sub in layer.sublayers)
+    if ([sub.name isEqualToString:name]) return sub;
+  return nil;
+}
+
+// The docked window's tint, drawn here under the blur's own mask so the two
+// never come apart (in the page, a CSS clip ran on its own clock): like
+// Siri's, solid black down to solid px from the top (just below the notch,
+// so it stays hidden), easing into a clearer smoky grey towards the bottom;
+// and over it, black (opacity black, 0 or 1, over blackSeconds) while it's
+// in the notch. Without tintSolid, none.
+static void setTint(napi_env env, napi_value o, CALayer* layer, NSRect bounds, CGFloat scale) {
+  double solid = number(env, o, "tintSolid", -1);
+  CAGradientLayer* tint = (CAGradientLayer*)named(layer, kTint);
+  if (solid < 0) {
+    [tint removeFromSuperlayer];
+    return;
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  if (!tint) {
+    tint = [CAGradientLayer layer];
+    tint.name = kTint;
+    tint.zPosition = 1000;  // over the backdrop the material makes later
+    CALayer* black = [CALayer layer];
+    black.name = kBlack;
+    black.backgroundColor = NSColor.blackColor.CGColor;
+    black.opacity = 0;
+    [tint addSublayer:black];
+    [layer addSublayer:tint];
+  }
+  tint.frame = bounds;
+  tint.contentsScale = scale;
+  named(tint, kBlack).frame = tint.bounds;
+  CGFloat h = MAX(bounds.size.height, 1);
+  // Layers here are y up: the gradient runs from the top (1) down (0).
+  tint.startPoint = CGPointMake(0.5, 1);
+  tint.endPoint = CGPointMake(0.5, 0);
+  CGColorRef (^black)(CGFloat) = ^(CGFloat a) { return [NSColor colorWithWhite:0 alpha:a].CGColor; };
+  if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency) {
+    tint.colors = @[ (__bridge id)black(1), (__bridge id)[NSColor colorWithRed:28 / 255.0 green:28 / 255.0 blue:30 / 255.0 alpha:1].CGColor ];
+    tint.locations = @[ @0, @0.45 ];
+  } else {
+    tint.colors = @[ (__bridge id)black(1), (__bridge id)black(1), (__bridge id)black(0.7), (__bridge id)black(0.42),
+                     (__bridge id)black(0.2), (__bridge id)black(0.1) ];
+    tint.locations = @[ @0, @(MIN(solid / h, 0.4)), @(MIN((solid + 60) / h, 0.41)), @0.42, @0.7, @1 ];
+  }
+  [CATransaction commit];
+  CALayer* cover = named(tint, kBlack);
+  float want = number(env, o, "black", 0) > 0.5 ? 1 : 0;
+  double seconds = number(env, o, "blackSeconds", 0);
+  if (seconds > 0 && cover.opacity != want) {
+    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(cover.presentationLayer ? cover.presentationLayer.opacity : cover.opacity);
+    fade.toValue = @(want);
+    fade.duration = seconds;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [cover addAnimation:fade forKey:@"opacity"];
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  cover.opacity = want;
+  [CATransaction commit];
+}
+
 // Masks view to the hanging shape, from o's left, right, bottom, shoulder,
-// radius and lift, with the glare along its edge; over seconds along the
-// curve (x1, y1, x2, y2) when given.
+// radius, lift and drop, with the tint and the glare along its edge; over
+// seconds along the curve (x1, y1, x2, y2) when given, or on the bar's
+// spring (springResponse, springBegin).
 static void setHangingShape(napi_env env, napi_value o, NSView* view, double seconds) {
   view.wantsLayer = YES;
   CALayer* layer = view.layer;
@@ -173,15 +277,24 @@ static void setHangingShape(napi_env env, napi_value o, NSView* view, double sec
     layer.mask = mask;
   }
   mask.frame = bounds;
+  // Drawn at the screen's scale, or the curves are rasterized at 1x and look jagged on a Retina screen.
+  CGFloat scale = view.window.backingScaleFactor ?: 2;
+  mask.contentsScale = scale;
+  CAShapeLayer* rim = rimLine(layer, bounds);
+  rim.contentsScale = scale;
+  named(layer, kRim).zPosition = 1001;  // the glare over the tint
+  setTint(env, o, layer, bounds, scale);
+  Spring spring = { number(env, o, "springResponse", 0), number(env, o, "springBegin", 0) };
   CGPathRef path = hangingPath(number(env, o, "left", 0), number(env, o, "right", bounds.size.width),
                                number(env, o, "bottom", bounds.size.height), number(env, o, "shoulder", 0),
-                               number(env, o, "radius", 0), number(env, o, "lift", 0), bounds.size.height);
+                               number(env, o, "radius", 0), number(env, o, "lift", 0),
+                               number(env, o, "drop", 0), bounds.size.height);
   CAMediaTimingFunction* curve = [CAMediaTimingFunction functionWithControlPoints:number(env, o, "x1", 0.25)
                                                                                  :number(env, o, "y1", 0.1)
                                                                                  :number(env, o, "x2", 0.25)
                                                                                  :number(env, o, "y2", 1)];
-  morphPath(mask, path, seconds, curve);
-  morphPath(rimLine(layer, bounds), path, seconds, curve);
+  morphPath(mask, path, seconds, curve, spring);
+  morphPath(rim, path, seconds, curve, spring);
   CGPathRelease(path);
 }
 
@@ -226,7 +339,7 @@ static int setBlurRadius(CALayer* layer, double radius, bool pure) {
     layer.filters = filters;
   }
   for (CALayer* sub in layer.sublayers) {
-    if ([sub.name isEqualToString:kRim]) continue;  // the glare, ours
+    if ([sub.name isEqualToString:kRim] || [sub.name isEqualToString:kTint]) continue;  // the glare and tint, ours
     bool hasBackdrop = [NSStringFromClass(sub.class) containsString:@"Backdrop"] || sub.sublayers.count;
     // The tint and fill layers over the backdrop.
     if (pure && !hasBackdrop) sub.hidden = YES;
@@ -259,6 +372,8 @@ static void styleBlur(napi_env env, napi_value o, NSVisualEffectView* blur, doub
     blur.layer.masksToBounds = NO;
   } else {
     blur.layer.mask = nil;
+    [named(blur.layer, kTint) removeFromSuperlayer];
+    [named(blur.layer, kRim) removeFromSuperlayer];
     blur.layer.cornerRadius = radius;
     blur.layer.cornerCurve = kCACornerCurveContinuous;
     blur.layer.masksToBounds = YES;
@@ -558,6 +673,60 @@ static napi_value notches(napi_env env, napi_callback_info info) {
   return list;
 }
 
+// Rooibos (a menu bar app) announces which displays its black menu bar is
+// showing on, as a distributed notification, whenever that changes and when
+// asked. The first call starts listening and asks; until Rooibos answers
+// (or when it isn't running), there are none.
+static NSString* const kRooibosBar = @"com.rowoldtw.rooibos.menuBar";
+static NSString* const kRooibosAsk = @"com.rowoldtw.rooibos.menuBar.ask";
+static NSArray<NSNumber*>* blackBars = nil;
+static double blackBarsAt = 0;
+static double blackBarsResponse = 0;
+static id blackBarsObserver = nil;
+
+static napi_value blackMenuBars(napi_env env, napi_callback_info info) {
+  if (!blackBarsObserver) {
+    NSDistributedNotificationCenter* center = NSDistributedNotificationCenter.defaultCenter;
+    blackBarsObserver = [center addObserverForName:kRooibosBar object:nil queue:NSOperationQueue.mainQueue
+                                        usingBlock:^(NSNotification* note) {
+      id shown = note.userInfo[@"shown"];
+      blackBars = [shown isKindOfClass:NSArray.class] ? shown : @[];
+      id at = note.userInfo[@"at"], response = note.userInfo[@"response"];
+      blackBarsAt = [at isKindOfClass:NSNumber.class] ? [at doubleValue] : CACurrentMediaTime();
+      blackBarsResponse = [response isKindOfClass:NSNumber.class] ? [response doubleValue] : 0;
+    }];
+    [center postNotificationName:kRooibosAsk object:nil userInfo:nil deliverImmediately:YES];
+  }
+  napi_value list;
+  napi_create_array_with_length(env, 0, &list);
+  uint32_t i = 0;
+  for (id value in blackBars ?: @[]) {
+    if (![value isKindOfClass:NSNumber.class]) continue;
+    napi_value v;
+    napi_create_double(env, [value doubleValue], &v);
+    napi_set_element(env, list, i++, v);
+  }
+  return list;
+}
+
+// When the black menu bars last changed (a CACurrentMediaTime()) and the
+// spring they slide on: { at, response }, zeros until Rooibos has said.
+static napi_value blackMenuBarsChange(napi_env env, napi_callback_info info) {
+  napi_value o;
+  napi_create_object(env, &o);
+  setNumber(env, o, "at", blackBarsAt);
+  setNumber(env, o, "response", blackBarsResponse);
+  return o;
+}
+
+// A light tap on the trackpad, like Boring Notch's when the cursor reaches the
+// notch. macOS plays it only while a finger is on a Force Touch trackpad.
+static napi_value haptic(napi_env env, napi_callback_info info) {
+  [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
+  return result(env, true);
+}
+
 __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_value fn;
   napi_create_function(env, "apply", 5, apply, NULL, &fn);
@@ -576,5 +745,11 @@ __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_e
   napi_set_named_property(env, exports, "notches", fn);
   napi_create_function(env, "panel", 5, panel, NULL, &fn);
   napi_set_named_property(env, exports, "panel", fn);
+  napi_create_function(env, "blackMenuBars", 13, blackMenuBars, NULL, &fn);
+  napi_set_named_property(env, exports, "blackMenuBars", fn);
+  napi_create_function(env, "blackMenuBarsChange", 19, blackMenuBarsChange, NULL, &fn);
+  napi_set_named_property(env, exports, "blackMenuBarsChange", fn);
+  napi_create_function(env, "haptic", 6, haptic, NULL, &fn);
+  napi_set_named_property(env, exports, "haptic", fn);
   return exports;
 }

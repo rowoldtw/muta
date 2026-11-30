@@ -308,15 +308,16 @@ html.muta-root:has(> body.is-docked)::before {
   pointer-events: none;
   background-color: transparent;
   /*
-   * Like Siri's: black at the notch, easing into a clearer smoky grey
-   * towards the bottom, over a heavy blur (pip-main.js), so what's behind
-   * shows only as soft light and shade.
+   * Solid black down to just below the notch, so the notch stays hidden
+   * (and it runs on from a black menu bar), then easing into a clearer
+   * smoky grey towards the bottom, like Siri's, over a heavy blur
+   * (pip-main.js), so what's behind shows only as soft light and shade.
    */
   background-image: linear-gradient(
     to bottom,
-    rgb(0 0 0 / 0.94) 0,
-    rgb(0 0 0 / 0.9) calc(var(--muta-lift, 0px) + var(--muta-notch-height, 38px)),
-    rgb(0 0 0 / 0.7) calc(var(--muta-lift, 0px) + var(--muta-notch-height, 38px) + 60px),
+    #000 0,
+    #000 calc(var(--muta-lift, 0px) + var(--muta-notch-height, 38px) + 6px),
+    rgb(0 0 0 / 0.7) calc(var(--muta-lift, 0px) + var(--muta-notch-height, 38px) + 66px),
     rgb(0 0 0 / 0.42) 42%,
     rgb(0 0 0 / 0.2) 70%,
     rgb(0 0 0 / 0.1) 100%
@@ -328,6 +329,10 @@ html.muta-root:has(> body.is-docked)::before {
     background-color 220ms ease-out,
     opacity 320ms ease-out;
 }
+/* glass.node draws the tint itself, under the blur's own mask, so they move as one. */
+html.muta-root:has(> body.is-docked.has-native-tint)::before {
+  display: none;
+}
 /* Docking: the fade comes in as the window flies up to the notch. */
 @starting-style {
   html.muta-root:has(> body.is-docked)::before {
@@ -337,10 +342,10 @@ html.muta-root:has(> body.is-docked)::before {
 html.muta-root:has(> body.is-docked.is-notched)::before {
   background-color: #000;
   clip-path: var(--muta-shape-in);
-  /* Going in: gathering speed into the notch. */
+  /* Going in: quick off the mark, settling into the notch (pip-main.js's SHRINK_MS and IN_CURVE). */
   transition:
-    clip-path 260ms cubic-bezier(0.5, 0, 0.7, 0.4),
-    background-color 160ms ease-in;
+    clip-path 300ms cubic-bezier(0.25, 0.75, 0.3, 1),
+    background-color 120ms ease-out;
 }
 :where(.muta-window.is-docked) > * {
   transition: opacity 180ms ease-out 120ms;

@@ -145,13 +145,19 @@ const VELOCITY_WINDOW_MS = 80
 const BAR = 44
 /** Docked at the notch, the window grows out for this long after a link is hovered (ms)... */
 const PEEK_MS = 2000
-/** ...and stays out this long after the cursor leaves it (ms). */
-const LEAVE_MS = 200
+/** ...and stays out this long after the cursor leaves it (ms), as Muta's notch did. */
+const LEAVE_MS = 100
 /** Coming out of the notch takes this long, along this curve, and going in this long, along this one (styles.css). */
 const EXPAND_MS = 340
 const OUT_CURVE = [0.2, 0.9, 0.1, 1]
-const SHRINK_MS = 260
-const IN_CURVE = [0.5, 0, 0.7, 0.4]
+const SHRINK_MS = 300
+// Quick off the mark and settling into the notch, like a critically damped spring (Muta's notch closed on one).
+const IN_CURVE = [0.25, 0.75, 0.3, 1]
+/** The docked tint's black fades out as it comes out of the notch, and back in going in (s). */
+const BLACK_OUT_S = 0.22
+const BLACK_IN_S = 0.12
+/** The docked tint is solid black this far past the notch (px). */
+const TINT_SOLID_PAST = 6
 /** The glass fades in or out over this (s). */
 const GLASS_FADE_S = 0.12
 /** How often a docked window checks where the cursor is (ms). */
@@ -243,24 +249,45 @@ function onScreen(p) {
 /**
  * The notch's shape as an SVG path: from the top of the screen (LIFT down
  * the window; nothing is drawn above it, where another display may be),
- * concave shoulders of radius s into sides at left and right, down to
- * bottom, with corners of radius b.
+ * straight down drop px (the height of a black menu bar it grows out of, or
+ * 0), then concave shoulders of radius s into sides at left and right, down
+ * to bottom, with corners of radius b. Every shape has the same segments, so
+ * CSS can morph one into another.
  */
-function hangingPath({ left, right, bottom, shoulder: s, radius: b }) {
+function hangingPath({ left, right, bottom, shoulder: s, radius: b, drop = 0 }) {
   const k = 0.5523
   const n = (v) => Math.round(v * 100) / 100
+  const top = LIFT + drop
   const pts = [
     ["M", left - s, LIFT],
     ["L", right + s, LIFT],
-    ["C", right + s - s * k, LIFT, right, LIFT + s - s * k, right, LIFT + s],
+    ["L", right + s, top],
+    ["C", right + s - s * k, top, right, top + s - s * k, right, top + s],
     ["L", right, bottom - b],
     ["C", right, bottom - b + b * k, right - b + b * k, bottom, right - b, bottom],
     ["L", left + b, bottom],
     ["C", left + b - b * k, bottom, left, bottom - b + b * k, left, bottom - b],
-    ["L", left, LIFT + s],
-    ["C", left, LIFT + s - s * k, left - s + s * k, LIFT, left - s, LIFT],
+    ["L", left, top + s],
+    ["C", left, top + s - s * k, left - s + s * k, top, left - s, top],
   ]
   return pts.map(([c, ...v]) => `${c} ${v.map(n).join(" ")}`).join(" ") + " Z"
+}
+
+/**
+ * The docked window's shapes, in its own coordinates (at: its bounds, rect:
+ * the notch's), hanging drop px lower under a black menu bar. Out: the
+ * window less its shoulders. In: the notch; under a black bar, just the
+ * notch's own rectangle, square, so it's all hidden in the bar.
+ */
+function notchShapes(at, rect, drop = 0) {
+  const left = rect.x - at.x
+  const shape = (l, r, bottom, s, b) => ({ left: l, right: r, bottom, shoulder: s, radius: b, lift: LIFT, drop })
+  return {
+    out: shape(SHOULDER, at.width - SHOULDER, at.height, SHOULDER, SHOULDER + 2),
+    into: drop
+      ? shape(left, left + rect.width, LIFT + rect.height, 0, 0)
+      : shape(left, left + rect.width, LIFT + rect.height, NOTCH_SHOULDER, NOTCH_RADIUS),
+  }
 }
 
 /** How far past a limit a rubber band lets you go (iOS's formula): less and less, never more than RUBBER_MAX. */
@@ -568,19 +595,32 @@ class Pip {
       poll: setInterval(() => this.pollNotch(), NOTCH_POLL_MS),
     }
     this.applyGlass()
-    // The shape out (the window's size) and in (the notch's), with the same
-    // segments so CSS can morph one into the other (styles.css).
-    // The blur (glass.node's shape()) follows the same shapes, in step.
+    this.shapeNotch(this.blackMenuBar())
+    this.pollNotch()
+  }
+
+  /**
+   * The shapes out (the window's size) and in (the notch's), with the same
+   * segments so CSS can morph one into the other (styles.css); the blur
+   * (glass.node's shape()) follows them, in step. Under a black menu bar
+   * (Rooibos's), both hang from the bar's bottom edge instead of the top of
+   * the screen, so the window grows out of the bar: in, it's just the notch,
+   * hidden in the bar; out, its shoulders curve out below the bar.
+   */
+  shapeNotch(blend, spring = null) {
+    const n = this.notch
+    const rect = n.rect
     const at = this.state.bounds
     const left = rect.x - at.x
-    const shape = (l, r, bottom, s, b) => ({ left: l, right: r, bottom, shoulder: s, radius: b, lift: LIFT })
-    this.notch.out = shape(SHOULDER, at.width - SHOULDER, at.height, SHOULDER, SHOULDER + 2)
-    this.notch.into = shape(left, left + rect.width, LIFT + rect.height, NOTCH_SHOULDER, NOTCH_RADIUS)
-    this.shapeGlass(this.notch.out, 0)
-    const out = hangingPath(this.notch.out)
-    const into = hangingPath(this.notch.into)
+    n.blend = blend
+    const drop = blend ? rect.height : 0
+    Object.assign(n, notchShapes(at, rect, drop))
+    // The bar sliding: on its spring, from when it started, so the two move as one.
+    this.shapeGlass(n.open ? n.out : n.into, 0, OUT_CURVE, spring && !reduceMotion() ? spring : {})
+    const out = hangingPath(n.out)
+    const into = hangingPath(n.into)
     // Just round the notch: an agent finishing lights it while the window's in (styles.css).
-    const ring = hangingPath(shape(left - NOTCH_RING, left + rect.width + NOTCH_RING, LIFT + rect.height + NOTCH_RING, NOTCH_SHOULDER + NOTCH_RING, NOTCH_RADIUS + NOTCH_RING))
+    const ring = hangingPath({ left: left - NOTCH_RING, right: left + rect.width + NOTCH_RING, bottom: LIFT + rect.height + NOTCH_RING, shoulder: NOTCH_SHOULDER + NOTCH_RING, radius: NOTCH_RADIUS + NOTCH_RING })
     this.renderNotch(`const h = document.documentElement.style
       h.setProperty("--muta-lift", "${LIFT}px")
       h.setProperty("--muta-shoulder", "${SHOULDER}px")
@@ -589,9 +629,26 @@ class Pip {
       h.setProperty("--muta-shape-out", ${JSON.stringify(`path("${out}")`)})
       h.setProperty("--muta-shape-in", ${JSON.stringify(`path("${into}")`)})
       h.setProperty("--muta-shape-ring", ${JSON.stringify(`path("${ring}")`)})
+      // glass.node draws the tint under the blur's own mask (styles.css then draws none).
+      b.classList.toggle("has-native-tint", ${this.nativeTint()})
       // Dark in either theme (main.js keeps it so while docked).
       b.classList.add("is-docked")`)
-    this.pollNotch()
+  }
+
+  /** Whether glass.node draws the docked tint itself (an older one leaves it to styles.css). */
+  nativeTint() {
+    return !!(this.native && this.native.blackMenuBarsChange)
+  }
+
+  /** Whether Rooibos's black menu bar is showing on the docked screen (glass.node hears it from Rooibos). */
+  blackMenuBar() {
+    if (!this.native || !this.native.blackMenuBars || !this.notch) return false
+    try {
+      const id = screen.getDisplayMatching(this.notch.rect).id
+      return this.native.blackMenuBars().includes(id)
+    } catch {
+      return false
+    }
   }
 
   clearNotch() {
@@ -626,6 +683,12 @@ class Pip {
     const n = this.notch
     if (!n || !this.alive() || this.drag || this.swipe || this.spring || this.landing) return
     this.holdAtNotch()
+    // Rooibos's bar showed or slid away: hang from its edge, or the screen's.
+    const blend = this.blackMenuBar()
+    if (blend !== n.blend) {
+      const change = this.native.blackMenuBarsChange ? this.native.blackMenuBarsChange() : null
+      this.shapeNotch(blend, change && change.response ? { springResponse: change.response, springBegin: change.at } : null)
+    }
     const now = Date.now()
     const c = screen.getCursorScreenPoint()
     // Out, the whole window counts; in, the notch and a little around it.
@@ -634,6 +697,8 @@ class Pip {
     if (over) n.over = now
     const open = over || now < n.until || (n.open && now - n.over < LEAVE_MS)
     if (open === n.open) return
+    // The cursor arriving on the notch taps the trackpad, as Boring Notch's does.
+    if (open && over && this.native && this.native.haptic) this.native.haptic()
     n.open = open
     clearTimeout(n.timer)
     const still = reduceMotion()
@@ -641,17 +706,20 @@ class Pip {
       // Grows out of the notch, blurred from the start: the blur grows with
       // the shape (styles.css's timing), black turning to the Siri tint.
       this.window.setIgnoreMouseEvents(false)
-      this.shapeGlass(n.out, still ? 0 : EXPAND_MS / 1000, OUT_CURVE)
+      this.shapeGlass(n.out, still ? 0 : EXPAND_MS / 1000, OUT_CURVE, { blackSeconds: still ? 0 : BLACK_OUT_S })
       this.fadeGlass(1, still ? 0 : GLASS_FADE_S)
       this.renderNotch(`b.classList.remove("is-notched")`)
     } else {
       // Shrinks into the notch, the blur with it, turning black; the blur
       // goes once it's in.
       this.window.setIgnoreMouseEvents(true)
-      this.shapeGlass(n.into, still ? 0 : SHRINK_MS / 1000, IN_CURVE)
-      n.timer = setTimeout(() => {
-        if (this.notch === n && !n.open) this.fadeGlass(0, 0)
-      }, still ? 0 : SHRINK_MS)
+      this.shapeGlass(n.into, still ? 0 : SHRINK_MS / 1000, IN_CURVE, { blackSeconds: still ? 0 : BLACK_IN_S })
+      // The blur goes once it's in, unless glass.node draws the tint: then the
+      // black notch is drawn there too, and stays.
+      if (!this.nativeTint())
+        n.timer = setTimeout(() => {
+          if (this.notch === n && !n.open) this.fadeGlass(0, 0)
+        }, still ? 0 : SHRINK_MS)
       // It gets no mouseleave once it lets clicks through, so its bars close here.
       this.closeMenu(true)
       this.renderNotch(`b.classList.add("is-notched")
@@ -700,11 +768,15 @@ class Pip {
   }
 
   /** Morphs the blur to a hanging shape over seconds, along curve (glass.node). */
-  shapeGlass(shape, seconds, curve = OUT_CURVE) {
+  shapeGlass(shape, seconds, curve = OUT_CURVE, extra = {}) {
     if (!this.native || !this.native.shape || !this.alive()) return
     const [x1, y1, x2, y2] = curve
+    const n = this.notch
+    // The tint (glass.node's, under the blur's mask): solid black to just below
+    // the notch, and all black while in it.
+    const tint = n && this.nativeTint() ? { tintSolid: LIFT + n.rect.height + TINT_SOLID_PAST, black: n.open ? 0 : 1 } : {}
     try {
-      this.native.shape(this.window.getNativeWindowHandle(), { ...shape, x1, y1, x2, y2 }, seconds)
+      this.native.shape(this.window.getNativeWindowHandle(), { ...shape, ...tint, x1, y1, x2, y2, ...extra }, seconds)
     } catch {}
   }
 
@@ -1199,6 +1271,9 @@ function menuBounds(windowBounds, pageButton, zoom, area) {
   return { x, y, width, height, from }
 }
 exports.menuBounds = menuBounds
+exports.hangingPath = hangingPath
+exports.notchShapes = notchShapes
+exports.LIFT = LIFT
 exports.holdForMenu = holdForMenu
 exports.nativeMenuOpen = nativeMenuOpen
 exports.MENU = MENU
