@@ -38,14 +38,14 @@ Phases are rough order, not releases. Each feature's file in [features/](feature
 > - [ ] [Tuck haptics](features/Phase%201/Tuck%20haptics.md): A tap on the trackpad as a tucking window lands at the side.
 > - [ ] [Magnet tuck](features/Phase%201/Magnet%20tuck.md): Pushed a quarter of the way past a side while held, a magnet pulls the window into its tucked place.
 > - [x] [Handle slides along its side](features/Phase%201/Handle%20slides%20along%20its%20side.md): Drag or swipe a tucked handle up and down its side; pull it 40px away to bring the window out.
-> - [ ] [Tucked window stays put across Spaces](features/Phase%201/Tucked%20window%20stays%20put%20across%20Spaces.md): A tucked window rests as just its handle, fully on screen, so switching Spaces no longer pulls it partway back.
+> - [x] [Tucked window stays put across Spaces](features/Phase%201/Tucked%20window%20stays%20put%20across%20Spaces.md): A tucked window morphs into a corner of the screen and becomes it; the corner rounds out under the cursor.
 
 > [!area] Pages
 >
 > - [x] [Hover to change pages](features/Phase%201/Hover%20to%20change%20pages.md): The page changes the moment you hover another link (with ⌘ held, by default).
 > - [x] [Page transitions](features/Phase%201/Page%20transitions.md): Pages slide up or down depending on where the link is, and sideways when stepping through the order.
 > - [x] [Properties pill](features/Phase%201/Properties%20pill.md): Properties start as a small "› Properties" pill and morph open when clicked.
-> - [x] [Overscroll](features/Phase%201/Overscroll.md): Pulling past a page's top or bottom rubber-bands and fades it gradually; a flick carries on past the end and eases back, like macOS.
+> - [x] [Overscroll](features/Phase%201/Overscroll.md): Pulling past a page's top or bottom rubber-bands and fades it gradually; a flick stops at the end, as any page's does.
 
 > [!area] Obsidian
 >
@@ -61,6 +61,7 @@ Phases are rough order, not releases. Each feature's file in [features/](feature
 > - [x] [Install with BRAT](features/Phase%201/Install%20with%20BRAT.md): BRAT installs the plugin from GitHub releases and keeps it updated.
 > - [x] [Install from source](features/Phase%201/Install%20from%20source.md): `scripts/install.sh` builds the native parts for this Mac and links a vault's plugin folder back to the repo.
 > - [x] [Release workflow](features/Phase%201/Release%20workflow.md): Pushing a version tag builds universal native parts, writes their checksums into `main.js` and publishes the release.
+> - [ ] [Windows support](features/Phase%201/Windows%20support.md): The floating preview on Windows too, not just macOS.
 
 > [!area] Any vault
 >

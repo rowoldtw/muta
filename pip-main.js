@@ -134,7 +134,21 @@ const PULL_OUT = 40
 const CEILING_FALLOFF = 120
 /** The most a window can be pulled past the bottom of the screen (px). */
 const RUBBER_MAX = 120
-const TUCK_VISIBLE = 12
+/**
+ * Tucked, the window morphs into a corner of the screen, turning black, and
+ * becomes it: Rooibos's own corner, when it's drawing one there, or else one
+ * of the window's own, this round (pt; the MacBook's, which Rooibos gives
+ * every corner), rounding out to this under the cursor.
+ */
+const CORNER_R = 27
+const CORNER_PEEK_R = 46
+/** The corner takes the cursor this far round it (px). */
+const CORNER_REACH = 14
+/** Morphing in or out of the corner: on a spring this quick (s). */
+const MORPH_RESPONSE = 0.42
+/** Going in, it turns black over this, this far in (ms); coming out, the black goes first. */
+const MORPH_BLACK_MS = 200
+const MORPH_BLACK_DELAY_MS = 120
 /** Coast distance = velocity (px/s) × this (UIKit's normal deceleration, 0.998/ms). */
 const PROJECTION_S = 0.998 / (1 - 0.998) / 1000
 /** The landing spring: critically damped, this response (s). */
@@ -294,6 +308,19 @@ function notchShapes(at, rect, drop = 0) {
   }
 }
 
+/**
+ * The tucked window's shape p of the way into its corner (0, the window as
+ * it is, w × h with corners radius round; 1, the corner itself: a square the
+ * corner's radius r, hollowed out round its far point, as the screen's
+ * rounded corner is), for glass.node's corner morph: its size, its corner in
+ * the screen's corner, the two on the screen's edges, and the far one (round,
+ * or negative, hollowed).
+ */
+function cornerMorph(w, h, radius, r, p) {
+  const lerp = (a, b) => a + (b - a) * p
+  return { morph: 1, morphW: lerp(w, r), morphH: lerp(h, r), morphA: lerp(radius, 0), morphE: lerp(radius, 0), morphF: lerp(radius, -r) }
+}
+
 /** How far past a limit a rubber band lets you go (iOS's formula): less and less, never more than RUBBER_MAX. */
 const rubber = (d) => (1 - 1 / ((d * 0.55) / RUBBER_MAX + 1)) * RUBBER_MAX
 
@@ -308,12 +335,24 @@ const reduceMotion = () => {
 const inside = (p, b, pad = 0) =>
   p.x >= b.x - pad && p.x < b.x + b.width + pad && p.y >= b.y - pad && p.y < b.y + b.height + pad
 
-/** Off the side of the screen but its handle. */
-function tuckedBounds(b, side) {
+/** Whether a window at b tucks into its side's bottom corner (else the top one). */
+const tucksLow = (b) => {
   const a = workArea(b)
-  const x =
-    side === "left" ? a.x - b.width + TUCK_VISIBLE : a.x + a.width - TUCK_VISIBLE
-  return { ...b, x }
+  return b.y + b.height / 2 > a.y + a.height / 2
+}
+
+/**
+ * Tucked: flush in a corner of the screen on side, all of it on screen
+ * (shown as just an arc along the corner, Pip.tuckIn()). The top corners sit
+ * under the menu bar, like Rooibos's. A window partly off screen is pulled
+ * back on by macOS as Spaces switch; this one has nowhere to be pulled from.
+ */
+function tuckedBounds(b, side) {
+  const d = screen.getDisplayMatching(b).bounds
+  const a = workArea(b)
+  const x = side === "left" ? d.x : d.x + d.width - b.width
+  const y = tucksLow(b) ? d.y + d.height - b.height : a.y
+  return { ...b, x, y }
 }
 
 class Pip {
@@ -325,10 +364,13 @@ class Pip {
    * state: { bounds, tucked, notched } where it was left.
    * onSettle({ bounds, tucked, notched }): where it was put, to keep.
    */
-  constructor({ windowId, dir, glass, swipes, state, onSettle, pace = 1 }) {
+  constructor({ windowId, dir, glass, swipes, state, onSettle, pace = 1, peekCorner = true }) {
+    this.peekCorner = peekCorner
     /** Every animation's length is multiplied by this (Settings → Animation speed). */
     this.pace = pace
     this.window = BrowserWindow.fromId(windowId)
+    /** The window's native handle, for glass.node (a fresh Buffer each time it's asked for). */
+    this.handle = this.window.getNativeWindowHandle()
     this.dir = dir
     this.native = loadGlass(dir)
     this.setGlass(glass)
@@ -347,13 +389,15 @@ class Pip {
     this.swipe = null
     this.helper = null
     this.setSwipes(swipes)
-    // macOS pulls a window that's mostly off screen back on as it first
-    // appears; a tucked one goes back where it belongs once it's shown.
+    this.tuck = null
+    // Tucked where it was left: just its corner's arc, at once. macOS can
+    // nudge a window as it first appears, so it's put back in its corner then.
     if (this.state.tucked) {
-      const start = tuckedBounds(this.state.bounds || spot(1, 1, this.bounds()), this.state.tucked)
+      this.tuckIn(this.state.tucked, false)
       setTimeout(() => {
-        if (this.alive() && !this.drag && !this.spring && !this.swipe)
-          this.window.setBounds(start)
+        if (!this.tuck || !this.alive() || this.drag || this.spring || this.swipe) return
+        const at = tuckedBounds(this.bounds(), this.tuck.side)
+        this.move(at.x, at.y)
       }, 400)
     }
     // Docked at the notch: shown for the hover that opened it, then into the notch.
@@ -425,15 +469,12 @@ class Pip {
     let target
     if (cx < a.x || cx > a.x + a.width) {
       const side = cx < a.x ? "left" : "right"
-      const out = spot(side === "right" ? 1 : 0, 0, b)
-      out.y = Math.round(
-        Math.min(
-          Math.max(cy - b.height / 2, a.y + MARGIN),
-          a.y + a.height - b.height - MARGIN
-        )
-      )
+      // Into the nearer corner on that side; untucked, it comes back to that corner's spot.
+      const out = spot(side === "right" ? 1 : 0, cy < a.y + a.height / 2 ? 0 : 1, b)
       this.state = { bounds: out, tucked: side, notched: false }
-      target = tuckedBounds(out, side)
+      // It flies into the corner, morphing into it as it goes.
+      this.settled()
+      return this.tuckIn(side, true, tucksLow(out), velocity)
     } else {
       const spots = []
       for (const col of [0, 0.5, 1])
@@ -450,7 +491,12 @@ class Pip {
       this.state = { bounds: target, tucked: null, notched: !!rect }
     }
     this.settled()
-    if (!this.state.notched) return this.springTo(target, velocity)
+    // macOS can refuse a position on the way (a window leaving the menu bar), so it's put there at the end.
+    if (!this.state.notched)
+      return this.springTo(target, velocity, () => {
+        const b = this.bounds()
+        if (this.alive() && (Math.abs(b.x - target.x) > 1 || Math.abs(b.y - target.y) > 1)) this.move(target.x, target.y)
+      })
     // It takes on the notch's look on its way up, so arriving is one motion;
     // it only decides whether to go into the notch once it has landed.
     this.landing = true
@@ -500,7 +546,272 @@ class Pip {
       .reduce((best, s) => (Math.abs(s.y - full.y) < Math.abs(best.y - full.y) ? s : best))
     this.state = { bounds: out, tucked: null, notched: false }
     this.settled()
-    this.springTo(this.state.bounds, { x: 0, y: 0 })
+    this.tuckOut(out)
+  }
+
+  // ── Tucked in a corner ────────────────────────────────────────────────
+  //
+  // Tucked, the window flies into a corner of the screen and morphs into it
+  // as it goes, like the notch: its shape tightens into the corner, its far
+  // corner turning from round to hollowed out as the screen's rounded corner
+  // is (cornerMorph(), drawn by glass.node's setCornerShape() every frame on
+  // the window's own spring), and it turns black, so it ends as the corner.
+  // Then Rooibos's own corner is the corner (told which, announceTuck(), it
+  // answers that it's drawing it, tuckDrawn()); without it (or with that
+  // corner off), the window draws that one corner itself. Under the cursor
+  // the trackpad taps, as at the notch, and the corner rounds out (Settings
+  // → Peek out of the corner: Rooibos's, or the window's own); a click on it
+  // (counted natively: glass.node's clicks()) or a swipe morphs the window
+  // back out, and a pull carries on as a drag. It sits flush in the corner,
+  // all on screen, so switching Spaces never shows it; the rest of it is
+  // see-through and lets clicks through but on the corner.
+
+  /** The tucked corner's square on screen. */
+  cornerSquare(t, size = CORNER_R) {
+    const b = this.bounds()
+    return {
+      x: t.side === "left" ? b.x : b.x + b.width - size,
+      y: t.low ? b.y + b.height - size : b.y,
+      width: size,
+      height: size,
+    }
+  }
+
+  /** Whether glass.node can shape a tucked window (an older one can't: it's just hidden then). */
+  canShapeCorner() {
+    return !!(this.native && this.native.shape && this.native.blackMenuBarsChange)
+  }
+
+  /** Sets the corner shape at once (glass.node); black fades in over it (black) as it becomes the corner. */
+  shapeCorner(shape, extra = {}) {
+    const t = this.tuck || this.untucking
+    if (!t || !this.canShapeCorner() || !this.alive()) return
+    try {
+      this.native.shape(this.handle, { corner: 1, cornerRight: t.side === "right" ? 1 : 0, cornerBottom: t.low ? 1 : 0, ...shape, ...extra }, 0)
+    } catch {}
+  }
+
+  /** Nothing of the window (Rooibos draws the corner), or its own black corner, r round. */
+  wedgeShape(r) {
+    return r ? { wedge: 1, wedgeR: r } : {}
+  }
+
+  /** The tucked corner's name ("bottom-right"…), or "". */
+  cornerName(t) {
+    return t ? `${t.low ? "bottom" : "top"}-${t.side}` : ""
+  }
+
+  /** Tells Rooibos which corner holds the preview ("" for none), and whether it's peeking. */
+  announceTuck(t) {
+    if (!this.native || !this.native.announceTuck) return
+    try {
+      // Rooibos rounds its corner out only when it's the one being drawn.
+      this.native.announceTuck(t ? screen.getDisplayMatching(this.bounds()).id : 0, this.cornerName(t), { peek: t && t.peek && !t.own ? 1 : 0 })
+    } catch {}
+  }
+
+  /**
+   * Whether Rooibos is drawing the tucked corner (else the window draws its
+   * own). A top corner is only Rooibos's while its black bar is showing: once
+   * the bar has slid away its top corners go up with it, to the top of the
+   * screen, and the window's corner, under the menu bar, is its own.
+   */
+  rooibosDraws(t) {
+    try {
+      if (!t || !this.native || !this.native.tuckDrawn || this.native.tuckDrawn() !== this.cornerName(t)) return false
+      if (t.low || !this.native.blackMenuBars) return true
+      return this.native.blackMenuBars().includes(screen.getDisplayMatching(this.bounds()).id)
+    } catch {
+      return false
+    }
+  }
+
+  /** The tucked corner as it rests: Rooibos's, or the window's own black one (peeking: rounder). */
+  showCorner(t) {
+    t.own = !this.rooibosDraws(t)
+    const r = t.r || (t.peek ? CORNER_PEEK_R : CORNER_R)
+    this.shapeCorner(this.wedgeShape(t.own ? r : 0), { black: 1, fade: 0 })
+  }
+
+  /**
+   * Morphs the window's shape from p0 to p1 of the way into its corner, on
+   * a critically damped spring, stepped every frame; done when it's there.
+   */
+  morph(p0, p1, done) {
+    clearInterval(this.morphTimer)
+    const b = this.bounds()
+    const radius = (this.glass && this.glass.radius) || 16
+    const omega = (2 * Math.PI) / (MORPH_RESPONSE * this.pace)
+    const start = performance.now()
+    const step = () => {
+      const s = (performance.now() - start) / 1000
+      const q = 1 - (1 + omega * s) * Math.exp(-omega * s)
+      const settled = q > 0.998 || !this.alive()
+      this.shapeCorner(cornerMorph(b.width, b.height, radius, CORNER_R, p0 + (p1 - p0) * (settled ? 1 : q)))
+      if (settled) {
+        clearInterval(this.morphTimer)
+        this.morphTimer = null
+        done()
+      }
+    }
+    this.morphTimer = setInterval(step, TICK_MS)
+    step()
+  }
+
+  /**
+   * Into the corner (side, low: the bottom one): flies there (with velocity,
+   * from a throw) and morphs into it as it goes, turning black. animate
+   * false: straight there.
+   */
+  tuckIn(side, animate, low = tucksLow(this.bounds()), velocity = { x: 0, y: 0 }) {
+    if (!this.alive()) return
+    if (this.tuck) clearInterval(this.tuck.poll)
+    clearTimeout(this.tuckDone)
+    clearInterval(this.morphTimer)
+    this.morphTimer = null
+    this.untucking = null
+    const at = tuckedBounds({ ...this.bounds(), ...(this.state.bounds || {}) }, side)
+    const clicks = this.native && this.native.clicks ? this.native.clicks(this.handle) : 0
+    const t = (this.tuck = { side, low, over: null, peek: false, clicks, own: false, poll: setInterval(() => this.pollTuck(), NOTCH_POLL_MS) })
+    this.window.setHasShadow(false)
+    this.applyGlass()
+    this.announceTuck(t)
+    // An older glass.node can't shape it: the window just goes, its corner still taking the cursor.
+    if (!this.canShapeCorner()) this.window.setOpacity(0)
+    if (!animate || reduceMotion()) {
+      this.move(at.x, at.y)
+      this.shapeCorner(this.wedgeShape(CORNER_R), { black: 1, fade: 0 })
+      setTimeout(() => this.tuck === t && this.showCorner(t), 150)
+      return this.pollTuck()
+    }
+    this.springTo(at, velocity)
+    const b = this.bounds()
+    this.shapeCorner(cornerMorph(b.width, b.height, (this.glass && this.glass.radius) || 16, CORNER_R, 0), {
+      black: 0,
+      fade: 0,
+      fadeSeconds: this.secs(MORPH_BLACK_MS),
+      fadeDelay: this.secs(MORPH_BLACK_DELAY_MS + MORPH_BLACK_MS),
+    })
+    clearTimeout(this.blackTimer)
+    this.blackTimer = setTimeout(
+      () => this.tuck === t && this.shapeCorner({ keep: 1 }, { black: 1, blackSeconds: this.secs(MORPH_BLACK_MS) }),
+      this.secs(MORPH_BLACK_DELAY_MS) * 1000
+    )
+    this.morph(0, 1, () => {
+      this.showCorner(t)
+      this.pollTuck()
+    })
+  }
+
+  /**
+   * Out of the corner: morphs back out of it, the black going, the page
+   * fading in, then lands on out (its spot); out null (a pull turned into a
+   * drag): straight back, where it is.
+   */
+  tuckOut(out = null) {
+    if (!this.tuck) return
+    const t = this.tuck
+    clearInterval(t.poll)
+    clearInterval(this.morphTimer)
+    clearInterval(this.bulgeTimer)
+    clearTimeout(this.blackTimer)
+    this.morphTimer = null
+    this.untucking = t
+    this.tuck = null
+    this.window.setIgnoreMouseEvents(false)
+    this.announceTuck(null)
+    const land = () => this.tuckOutDone()
+    if (!out || reduceMotion()) {
+      this.shapeCorner({ whole: 1 }, { black: 0, fade: 1 })
+      if (out) this.move(out.x, out.y)
+      return this.tuckOutDone()
+    }
+    const b = this.bounds()
+    this.shapeCorner(cornerMorph(b.width, b.height, (this.glass && this.glass.radius) || 16, CORNER_R, 1), {
+      black: 0,
+      blackSeconds: this.secs(MORPH_BLACK_MS),
+      fade: 1,
+      fadeSeconds: this.secs(MORPH_BLACK_MS),
+      fadeDelay: this.secs(MORPH_BLACK_MS / 2),
+    })
+    // It flies to its spot as it morphs out, its shape held to its own corner.
+    this.springTo(out, { x: 0, y: 0 })
+    this.morph(1, 0, land)
+    // However it goes, it's whole again once it's out.
+    clearTimeout(this.tuckDone)
+    this.tuckDone = setTimeout(land, MORPH_RESPONSE * this.pace * 2000)
+  }
+
+  /** Back out: no mask, the window all there and its shadow back. */
+  tuckOutDone() {
+    clearTimeout(this.tuckDone)
+    if (this.tuck || !this.alive() || !this.untucking) return
+    clearInterval(this.morphTimer)
+    this.morphTimer = null
+    this.window.setHasShadow(true)
+    this.applyGlass()
+    this.shapeCorner({}, { clear: 1, fade: 1 })
+    this.window.setOpacity(1)
+    this.untucking = null
+  }
+
+  /**
+   * Tucked, the window lets clicks through but on its corner (and while
+   * it's held). The cursor arriving there taps the trackpad, as at the notch,
+   * and the corner rounds out while it's there (Peek out of the corner); a
+   * click on it brings the window back.
+   */
+  pollTuck() {
+    const t = this.tuck
+    if (!t || !this.alive() || this.morphTimer) return
+    // Rooibos started (or stopped) drawing the corner: the window's own goes (or comes).
+    if (t.over !== null && t.own === this.rooibosDraws(t)) this.showCorner(t)
+    const c = screen.getCursorScreenPoint()
+    // The corner takes the cursor a little way round it (further while it's rounded out to peek).
+    const reach = (t.peek ? CORNER_PEEK_R : CORNER_R) + CORNER_REACH
+    const over = !!(this.drag || this.swipe) || inside(c, this.cornerSquare(t, reach))
+    if (over && !this.drag && this.native && this.native.clicks) {
+      const clicks = this.native.clicks(this.handle)
+      if (clicks > t.clicks) return this.untuck()
+      t.clicks = clicks
+    }
+    if (over === t.over) return
+    const first = t.over === null
+    t.over = over
+    this.window.setIgnoreMouseEvents(!over)
+    if (first && !over) return
+    if (over && this.native && this.native.haptic) this.native.haptic()
+    const peek = over && this.peekCorner !== false
+    if (peek === t.peek) return
+    t.peek = peek
+    this.announceTuck(t)
+    if (t.own) this.bulge(peek ? CORNER_PEEK_R : CORNER_R)
+  }
+
+  /** The window's own corner rounds out to (or back from) r on a quick spring. */
+  bulge(r) {
+    clearInterval(this.bulgeTimer)
+    const t = this.tuck
+    if (!t) return
+    const from = t.r || CORNER_R
+    if (reduceMotion()) {
+      t.r = r
+      return this.shapeCorner(this.wedgeShape(r))
+    }
+    const omega = (2 * Math.PI) / (0.3 * this.pace)
+    const start = performance.now()
+    this.bulgeTimer = setInterval(() => {
+      const s = (performance.now() - start) / 1000
+      const p = 1 - (1 + omega * s) * Math.exp(-omega * s)
+      t.r = from + (r - from) * Math.min(p, 1)
+      this.shapeCorner(this.wedgeShape(t.r))
+      if (p > 0.999 || this.tuck !== t) clearInterval(this.bulgeTimer)
+    }, TICK_MS)
+  }
+
+  /** Settings → Peek out of the corner. */
+  setPeek(on) {
+    this.peekCorner = on
   }
 
   settled() {
@@ -756,7 +1067,8 @@ class Pip {
 
   /** The glass to use: docked at the notch, a heavy pure blur in the notch's shape, like Siri's. */
   glassNow() {
-    if (!this.notch) return this.glass
+    // Tucked, shaped to its corner, with no shadow (the window's would show round all of it).
+    if (!this.notch) return this.tuck && this.glass ? { ...this.glass, shaped: true } : this.glass
     // Docked, always blurred (even with Glass off), or the page can't be read.
     return {
       alpha: 1,
@@ -1003,12 +1315,12 @@ class Pip {
     if (!this.alive()) return
     this.landing = false
     if (this.notch && !this.notch.open) return // the notch itself doesn't drag
+    if (this.tuck && this.morphTimer) return // still going into its corner
     if (this.notch) this.undock()
     this.spring = null
     this.swipe = null
     const c = screen.getCursorScreenPoint()
     const b = this.bounds()
-    // A tucked handle slides up and down its side; pulled away from it, the window comes out.
     this.drag = {
       ox: c.x - b.x,
       oy: c.y - b.y,
@@ -1017,36 +1329,41 @@ class Pip {
       tracker: new Tracker(),
       tucked: this.state.tucked,
       startX: c.x,
+      startY: c.y,
     }
     this.drag.tracker.add(b.x, b.y, performance.now())
     this.setMoving(true)
     this.tick()
   }
 
-  /** Slides a tucked handle to y along its side, kept on screen. */
-  slideHandle(y) {
-    const b = this.bounds()
-    const a = workArea(b)
-    this.move(b.x, Math.min(Math.max(y, a.y), a.y + a.height - b.height))
-  }
-
   /** Keeps where a tucked handle was slid to. */
-  keepHandle() {
-    if (!this.state.tucked) return
-    this.state = { ...this.state, bounds: { ...(this.state.bounds || this.bounds()), y: this.bounds().y } }
-    this.settled()
+  /** A drag or swipe on a tucked window that didn't pull it out: it's back flush in its corner. */
+  settleTuck() {
+    if (!this.tuck || !this.alive()) return
+    const at = tuckedBounds({ ...this.bounds(), ...(this.state.bounds || {}) }, this.tuck.side)
+    const b = this.bounds()
+    if (b.x !== at.x || b.y !== at.y) this.move(at.x, at.y)
   }
 
   followDrag(now) {
     const c = screen.getCursorScreenPoint()
     if (this.drag.tucked) {
-      const pull = this.drag.tucked === "right" ? this.drag.startX - c.x : c.x - this.drag.startX
+      // Pulled away from its corner, any way, it comes out.
+      const pull = Math.hypot(c.x - this.drag.startX, c.y - this.drag.startY)
       if (pull > PULL_OUT) {
-        this.drag = null
-        this.setMoving(false)
-        return this.untuck()
+        // Pulled out: it grows back and carries on as an ordinary drag, the
+        // window following the cursor from here, thrown to its spot on release.
+        const b = this.bounds()
+        this.drag.tucked = null
+        this.drag.ox = c.x - b.x
+        this.drag.oy = c.y - b.y
+        this.drag.tracker = new Tracker()
+        this.drag.tracker.add(b.x, b.y, now)
+        this.state = { ...this.state, tucked: null }
+        this.tuckOut(null)
+        this.settled()
       }
-      return this.slideHandle(c.y - this.drag.oy)
+      return
     }
     const raw = { x: c.x - this.drag.ox, y: c.y - this.drag.oy }
     this.drag.tracker.add(raw.x, raw.y, now)
@@ -1061,7 +1378,7 @@ class Pip {
     if (this.drag.tucked) {
       this.drag = null
       this.setMoving(false)
-      return this.keepHandle()
+      return this.settleTuck()
     }
     this.followDrag(performance.now())
     const v = this.drag.tracker.velocity()
@@ -1083,6 +1400,7 @@ class Pip {
     this.glass = options
     if (!this.native || !this.alive()) return
     if (this.notch && !this.notch.open) return // faded back in as it comes out
+    if (this.tuck) return // put back as it comes out of its corner
     this.applyGlass()
   }
 
@@ -1168,13 +1486,13 @@ class Pip {
     this.swipe = null
     if (this.drag) return
     const b = this.bounds()
-    if (!inside({ x, y }, b)) return
-    // A swipe on a tucked handle slides it along its side; away from the side, the window comes out.
-    if (this.state.tucked) {
-      this.spring = null
-      this.swipe = { tucked: this.state.tucked, y: b.y, startY: b.y, cx: x, cy: y, pull: 0 }
+    // Tucked, only a swipe on its corner counts (the rest of the window is see-through); swiped away, it comes out.
+    if (this.tuck) {
+      if (this.morphTimer || !inside({ x, y }, this.cornerSquare(this.tuck, CORNER_R + CORNER_REACH))) return
+      this.swipe = { tucked: this.tuck.side, pull: 0 }
       return
     }
+    if (!inside({ x, y }, b)) return
     // Docked, the bar is the band beside the notch, below the part above the screen.
     const bar = this.notch ? LIFT + this.notch.rect.height : BAR
     if (y >= b.y + bar) return // over the page: it scrolls
@@ -1198,18 +1516,12 @@ class Pip {
   swipeMoved(dx, dy, natural, ms) {
     const s = this.swipe
     if (s.tucked) {
-      const sign = natural ? 1 : -1
-      s.pull += (s.tucked === "right" ? -dx : dx) * sign
+      // Swiped away from its corner, any way, it comes out.
+      s.pull += Math.hypot(dx, dy)
       if (s.pull > PULL_OUT) {
         this.swipe = null
         return this.untuck()
       }
-      s.y += dy * sign
-      this.slideHandle(s.y)
-      // Held at the screen's end, it turns straight back.
-      s.y = this.bounds().y
-      // The cursor rides along on the handle, so the swipe keeps landing on it.
-      this.warp(s.cx, s.cy + (this.bounds().y - s.startY))
       return
     }
     // The window follows the fingers, whichever way scrolling goes.
@@ -1241,7 +1553,7 @@ class Pip {
   swipeEnded(ms) {
     if (this.swipe.tucked) {
       this.swipe = null
-      return this.keepHandle()
+      return this.settleTuck()
     }
     // Fingers that rested before lifting throw nothing.
     this.swipe.tracker.add(this.swipe.fingers.x, this.swipe.fingers.y, ms)
@@ -1269,6 +1581,12 @@ class Pip {
     if (this.menu && !this.menu.isDestroyed()) this.menu.destroy()
     this.menu = null
     if (this.notch) this.clearNotch()
+    if (this.tuck) clearInterval(this.tuck.poll)
+    clearInterval(this.morphTimer)
+    clearInterval(this.bulgeTimer)
+    clearTimeout(this.tuckDone)
+    clearTimeout(this.blackTimer)
+    if (this.tuck || this.untucking) this.announceTuck(null)
     this.stopClock()
     this.drag = null
     this.spring = null
@@ -1309,6 +1627,7 @@ function menuBounds(windowBounds, pageButton, zoom, area) {
 }
 exports.menuBounds = menuBounds
 exports.hangingPath = hangingPath
+exports.cornerMorph = cornerMorph
 exports.notchShapes = notchShapes
 exports.LIFT = LIFT
 exports.holdForMenu = holdForMenu

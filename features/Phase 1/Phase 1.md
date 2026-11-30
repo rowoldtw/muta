@@ -57,6 +57,7 @@ name: The floating window
 > - [[Install with BRAT]]
 > - [[Install from source]]
 > - [[Release workflow]]
+> - [[Windows support]]
 
 > [!area] Any vault
 >

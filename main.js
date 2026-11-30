@@ -47,15 +47,8 @@ const SWITCH = {
   /** Stepping through the roadmap: the pages slide side by side, a page's width (plus gap px) apart. */
   sideways: { duration: 460, gap: 24, ease: "cubic-bezier(0.32, 0.72, 0, 1)" },
 }
-/** A flick into a page's end carries on past it and eases back: peaking after this long (ms), at most this far (px). */
-const BOUNCE_TAU_MS = 80
-const BOUNCE_MAX = 40
-/** Over its last this long (ms), a flick's bounce eases to rest. */
-const BOUNCE_SETTLE_MS = 160
 /** How much the page fades when pulled as far as it goes past its end. */
 const OVERSCROLL_FADE = 0.7
-/** How long after a bounce starts the trackpad's touch-down can still turn it into a pull (ms): it arrives late. */
-const TOUCH_WAIT_MS = 60
 /**
  * Watching agents edit: an edit heard of later than this after it was made
  * is left alone (read back after a reload, say); one not on the page by this
@@ -144,6 +137,8 @@ const DEFAULTS = {
    * the links on the note you hovered from.
    */
   orderNotes: "",
+  /** The preview window's leaf, to close if Obsidian reopens it at launch. */
+  windowLeaf: null,
   /** Liquid Glass behind the window (macOS 26 on); off, the window is a plain tint. */
   glass: true,
   /** "regular" blurs what's behind; "clear" barely does. */
@@ -156,6 +151,8 @@ const DEFAULTS = {
   swipeToMove: true,
   /** Pages pull past their ends and spring back. */
   overscroll: true,
+  /** A tucked window's corner bulges out a little under the cursor. */
+  peekCorner: true,
   /** Links to the previewed note turn yellow in Obsidian's other windows. */
   markPreviewed: true,
   /** The key to hold while hovering a link to preview it ("meta", "alt", "ctrl", "shift"), or "none". */
@@ -1128,7 +1125,6 @@ function keysOutline(pills, width, height) {
  */
 const windowTheme = (docked, light) => (docked || !light ? "theme-dark" : "theme-light")
 
-/** The keys to hold while hovering a link to preview it (settings.hoverKey). */
 /** Settings → Animation speed: every animation's length is multiplied by its pace. */
 const PACES = { relaxed: 1.4, default: 1.15, quick: 0.95, quicker: 0.8 }
 const PACE_NAMES = { relaxed: "Relaxed", default: "Default", quick: "Quick", quicker: "Quicker" }
@@ -1136,6 +1132,7 @@ let pace = 1
 /** An animation's length (ms) at the chosen speed. */
 const paced = (ms) => ms * pace
 
+/** The keys to hold while hovering a link to preview it (settings.hoverKey). */
 const HOVER_KEYS = { meta: "⌘ Command", alt: "⌥ Option", ctrl: "⌃ Control", shift: "⇧ Shift", none: "None: any hover" }
 
 /**
@@ -1268,28 +1265,6 @@ function changedLines(text) {
     .filter((line) => line.length >= 4 && !/^[-|:\s]+$/.test(line))
 }
 
-/**
- * A flick's bounce past a page's end, starting at the page's own speed v
- * (px/ms) so it never stalls or jumps as it hits the end: a critically
- * damped spring, x(t) = v·t·e^(−t/τ), always the same pace, its distance
- * eased off towards BOUNCE_MAX (tanh keeps the speed it starts at; stiffening
- * the spring instead made fast flicks snap back). Points a frame (8ms)
- * apart, ending back at 0.
- */
-function bouncePath(v) {
-  const tau = BOUNCE_TAU_MS
-  const duration = tau * 9
-  const points = []
-  for (let t = 0; t <= duration; t += 8) {
-    const free = v * t * Math.exp(-t / tau)
-    // Over its last moments it eases to exactly 0, so even a hard flick doesn't pop into place at the end.
-    const settle = Math.min(1, (duration - t) / BOUNCE_SETTLE_MS)
-    points.push({ t, x: BOUNCE_MAX * Math.tanh(free / BOUNCE_MAX) * settle * settle * (3 - 2 * settle), offset: t / duration })
-  }
-  points.push({ t: duration, x: 0, offset: 1 })
-  return { points, duration }
-}
-
 /** Whether path p is folder dir or inside it. */
 const within = (p, dir) => p === dir || p.startsWith(dir + "/")
 
@@ -1361,6 +1336,7 @@ module.exports = class extends Plugin {
       instance.onLinkHover = original
     })
     this.watchHoverKey(window)
+    this.app.workspace.onLayoutReady(() => this.closeRestoredWindow())
     // And Obsidian's other windows: open now, and opened later.
     this.app.workspace.onLayoutReady(() =>
       this.app.workspace.iterateAllLeaves((leaf) => {
@@ -1427,6 +1403,19 @@ module.exports = class extends Plugin {
   onunload() {
     this.agents.stop()
     this.closeWindow()
+  }
+
+  /**
+   * Obsidian saves its windows with the workspace and opens them again at
+   * launch, the preview's among them, as an ordinary window with nothing
+   * driving it (still, and not at the notch). It's closed; the next hover
+   * opens the preview afresh.
+   */
+  closeRestoredWindow() {
+    const id = this.settings.windowLeaf
+    if (!id || (this.leaf && this.leaf.id === id)) return
+    const leaf = this.app.workspace.getLeafById && this.app.workspace.getLeafById(id)
+    if (leaf) leaf.detach()
   }
 
   // ── Agents: a beam for each one at work in the vault ────────────────
@@ -2498,6 +2487,9 @@ module.exports = class extends Plugin {
     await this.ensureNatives()
     const before = new Set(BrowserWindow.getAllWindows().map((w) => w.id))
     this.leaf = this.app.workspace.openPopoutLeaf({ size: SIZE })
+    // Obsidian keeps its windows in the workspace and reopens them at launch: remembered, so that one's closed.
+    this.settings.windowLeaf = this.leaf.id
+    this.saveData(this.settings)
     // Its window can take a while on a cold start.
     let win = null
     for (let i = 0; i < WINDOW_WAIT_MS / 25 && !win; i++) {
@@ -2536,6 +2528,7 @@ module.exports = class extends Plugin {
       glass: this.glassOptions(),
       swipes: this.settings.swipeToMove,
       pace,
+      peekCorner: this.settings.peekCorner,
       state: {
         bounds: this.settings.bounds,
         tucked: this.settings.tucked,
@@ -2598,6 +2591,7 @@ module.exports = class extends Plugin {
         this.pip.setGlass(this.glassOptions())
         this.pip.setSwipes(this.settings.swipeToMove)
         if (this.pip.setPace) this.pip.setPace(pace)
+        if (this.pip.setPeek) this.pip.setPeek(this.settings.peekCorner)
       }
     }
     if (this.settings.agentIndicator) this.agents.start()
@@ -2932,9 +2926,6 @@ module.exports = class extends Plugin {
     let settled = false // let go of a pull: the momentum that follows mustn't pull again
     let held = false // this gesture was cancelled for a pull, so it can't scroll the page natively
     let lastWheel = 0
-    let speed = 0 // how fast the page is scrolling (px/ms, smoothed), for a flick's bounce
-    let bouncing = null // a flick's bounce off the end, and when it started
-    let bouncedAt = 0
     let timer = 0
     let frame = 0
     let last = 0
@@ -2986,14 +2977,6 @@ module.exports = class extends Plugin {
         easing: "cubic-bezier(0.32, 0.72, 0, 1)",
       })
     }
-    // A flick's bounce off the end (bouncePath()), drawn as keyframes, fading as it goes out.
-    const overshoot = (v) => {
-      const { points, duration } = bouncePath(v)
-      const frames = points.map(({ x, offset }) => ({ transform: `translateY(${x.toFixed(2)}px)`, opacity: fade(x), offset }))
-      frames[frames.length - 1] = { transform: "none", opacity: 1, offset: 1 }
-      bouncing = el.animate(frames, { duration, easing: "linear" })
-      bouncedAt = performance.now()
-    }
     this.onGesture((phase) => {
       phases = true
       lifted = phase === "ended" || phase === "momentum"
@@ -3001,16 +2984,6 @@ module.exports = class extends Plugin {
       if (phase === "began") {
         settled = false
         win.clearTimeout(timer)
-        // A new swipe's touch-down arriving just after its first scrolls set
-        // off a bounce (it comes the long way, through the main process): not
-        // momentum after all, so the bounce becomes a pull from where it's got to.
-        if (bouncing && performance.now() - bouncedAt < TOUCH_WAIT_MS && el) {
-          const x = new DOMMatrix(win.getComputedStyle(el).transform).m42
-          bouncing.cancel()
-          shown = raw = x
-          draw()
-        }
-        bouncing = null
       }
       if (lifted) {
         // macOS keeps sending the swipe's momentum after the fingers lift;
@@ -3036,45 +3009,24 @@ module.exports = class extends Plugin {
         // left to scroll natively would be stuck.)
         const now = performance.now()
         if (!event.cancelable || now - lastWheel > HELD_GAP_MS) held = false
-        // The scroll's speed, from the time since the last one (wheel events come once a frame).
-        const gap = Math.min(Math.max(now - lastWheel, 4), 40)
-        speed = now - lastWheel > HELD_GAP_MS ? dy / 16 : speed * 0.4 + (dy / gap) * 0.6
         lastWheel = now
         if (!raw && !((atTop && dy < 0) || (atBottom && dy > 0))) {
-          // A flick's momentum about to reach the end with this scroll: the
-          // bounce starts now, as the page gets there, not a frame after it
-          // has stopped (that frame standing still was the delay).
-          const reaching = dy < 0 ? page.scrollTop + dy <= 0 : page.scrollTop + page.clientHeight + dy >= page.scrollHeight - 1
-          if (reaching && lifted && phases && !settled && !held) {
-            settled = true
-            el = sizer()
-            if (el && !reduceMotion()) {
-              el.getAnimations().forEach((x) => x.cancel())
-              overshoot(-speed)
-            }
-            return
-          }
           if (held) {
             event.preventDefault()
             page.scrollTop += dy
           }
           return
         }
+        // A flick's momentum reaching the end stops there, as any page's does:
+        // it's left alone (not swallowed, so the next swipe scrolls natively
+        // at once). Only fingers on the trackpad pull past the end.
+        if (lifted && !raw) return
         event.preventDefault()
         held = true
         if (settled) return
         if (!raw) {
           el = sizer()
           if (el) el.getAnimations().forEach((a) => a.cancel())
-        }
-        if (lifted && !raw) {
-          // A flick's momentum running into the end: the page carries on past
-          // it at once, at the speed it had, and eases back (overshoot()); the
-          // rest of the momentum is ignored. If this turns out to be a new
-          // swipe whose touch-down is late, the bounce becomes a pull (above).
-          settled = true
-          if (el && !reduceMotion()) overshoot(-speed)
-          return
         }
         const next = raw - dy
         // Scrolling back in past the end lets the page scroll normally again.
@@ -3441,6 +3393,12 @@ class MutaSettings extends PluginSettingTab {
       )
       .addSetting((s) =>
         s
+          .setName("Peek out of the corner")
+          .setDesc("A tucked window's corner rounds out a little when the cursor is on it.")
+          .addToggle((t) => t.setValue(plugin.settings.peekCorner).onChange((v) => save("peekCorner", v)))
+      )
+      .addSetting((s) =>
+        s
           .setName("Overscroll")
           .setDesc("Pages pull past their top and bottom and spring back.")
           .addToggle((t) => t.setValue(plugin.settings.overscroll).onChange((v) => save("overscroll", v)))
@@ -3538,10 +3496,8 @@ module.exports.testing = {
   CURSOR_HOOK_MARK,
   OPENCODE_PLUGIN,
   RUNNING_MIN,
-  bouncePath,
   rubberBand,
   within,
-  BOUNCE_MAX,
   changedLines,
   blocksWith,
   innermost,

@@ -260,23 +260,13 @@ html.muta-root body.muta-window .mod-root .metadata-container .metadata-content 
   }
 }
 
-/* Tucked past a screen edge, the preview shows only a thin handle: click, drag or swipe it to bring the window back. */
-.muta-window:is(.is-tucked-left, .is-tucked-right)::after {
-  content: "";
-  position: fixed;
-  top: 0;
-  bottom: 0;
-  width: 12px;
-  z-index: 100;
-  cursor: pointer;
-  background: linear-gradient(var(--text-muted), var(--text-muted)) center / 3px
-    32px no-repeat;
-}
-.muta-window.is-tucked-left::after {
-  right: 0;
-}
-.muta-window.is-tucked-right::after {
-  left: 0;
+/*
+ * Tucked into a corner of the screen, the window is shaped to that corner
+ * (pip-main.js, glass.node): a press on it is the corner's (it brings the
+ * window back), not the page's.
+ */
+.muta-window:is(.is-tucked-left, .is-tucked-right) > * {
+  pointer-events: none !important;
 }
 
 /*

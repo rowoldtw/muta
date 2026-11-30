@@ -24,10 +24,14 @@
 //   glass.blackMenuBarsChange() → { at, response }: when they last changed
 //     (CACurrentMediaTime()) and the spring the bar slides on
 //   glass.haptic() → a tap on the trackpad (while a finger is on it)
+//   glass.announceTuck(displayId, corner, { peek }) → tells Rooibos which corner holds the preview
+//   glass.tuckDrawn() → the corner Rooibos is drawing it in, or ""
+//   glass.clicks(win.getNativeWindowHandle()) → how many clicks the window has had
 // shape()'s tintSolid, black and blackSeconds draw the docked tint under the
 // same mask (see setTint()); springResponse and springBegin morph on the
 // bar's spring instead of the curve; content (0 or 1) and contentSeconds
-// fade the page with it (fadeContent()).
+// fade the page with it (fadeContent()). With corner, a tucked window in its
+// corner (setCornerShape()).
 //   glass.panel(win.getNativeWindowHandle(), { show, x, y, width, height, radius,
 //               fromX, fromY, fromWidth, fromHeight, fromRadius, seconds, x1, y1, x2, y2, material, dark,
 //               glass, clear, tint, circular })
@@ -60,6 +64,7 @@ extern napi_status napi_create_array_with_length(napi_env, size_t, napi_value*);
 extern napi_status napi_set_element(napi_env, napi_value, uint32_t, napi_value);
 extern napi_status napi_create_object(napi_env, napi_value*);
 extern napi_status napi_create_double(napi_env, double, napi_value*);
+extern napi_status napi_get_value_string_utf8(napi_env, napi_value, char*, size_t, size_t*);
 
 static NSString* const kId = @"muta-glass";
 static NSString* const kPanel = @"muta-panel";
@@ -335,12 +340,252 @@ static void setHangingShape(napi_env env, napi_value o, NSView* view, double sec
   CGPathRelease(path);
 }
 
+static NSString* const kCorner = @"muta-corner";
+static NSString* const kCornerBlack = @"muta-corner-black";
+
+static void fadeLayer(CALayer* layer, float want, double seconds) {
+  if (seconds > 0 && layer.opacity != want) {
+    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(layer.presentationLayer ? layer.presentationLayer.opacity : layer.opacity);
+    fade.toValue = @(want);
+    fade.duration = seconds;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [layer addAnimation:fade forKey:@"opacity"];
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  layer.opacity = want;
+  [CATransaction commit];
+}
+
+// Bumped by every fadeWindow(), so a delayed fade asked for earlier (going
+// into a corner) can't land after a later one (coming straight back out).
+static int fadeGeneration = 0;
+
+// The whole window (its page, and its glass) fades to alpha over seconds,
+// after delay.
+static void fadeWindow(NSView* root, double alpha, double seconds, double delay) {
+  int generation = ++fadeGeneration;
+  void (^go)(void) = ^{
+    if (generation != fadeGeneration) return;
+    for (NSView* v in root.subviews) {
+      if ([v.identifier isEqualToString:kPanel]) continue;
+      // Liquid Glass doesn't fade with its view: it's hidden once the rest has faded, and shown first.
+      bool glass = !isPage(v);
+      if (glass && alpha > 0) v.hidden = NO;
+      if (seconds <= 0) {
+        v.alphaValue = alpha;
+        if (glass && alpha <= 0) v.hidden = YES;
+        continue;
+      }
+      [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+        context.duration = seconds;
+        context.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        v.animator.alphaValue = alpha;
+      } completionHandler:^{
+        if (glass && generation == fadeGeneration && v.alphaValue <= 0) v.hidden = YES;
+      }];
+    }
+  };
+  if (delay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), go);
+  else go();
+}
+
+// The shape a tucked window morphs through into its corner: held in the
+// screen's corner A (the window sits flush in it; dx, dy point inwards),
+// w × h, its corner at A round by a, the two on the screen's edges by e, and
+// the one across from A round by f or, f negative, hollowed out round its
+// point as the screen's rounded corner is.
+static CGPathRef cornerMorphPath(CGPoint A, CGFloat dx, CGFloat dy, CGFloat w, CGFloat h, CGFloat a, CGFloat e, CGFloat f) {
+  CGFloat lim = MIN(w, h) / 2;
+  a = MIN(MAX(a, 0), lim);
+  e = MIN(MAX(e, 0), lim);
+  f = MAX(MIN(f, MIN(w, h)), -MIN(w, h));
+  CGPoint B = CGPointMake(A.x + dx * w, A.y), C = CGPointMake(A.x + dx * w, A.y + dy * h), D = CGPointMake(A.x, A.y + dy * h);
+  CGMutablePathRef m = CGPathCreateMutable();
+  CGPathMoveToPoint(m, NULL, A.x + dx * w / 2, A.y);
+  CGPathAddArcToPoint(m, NULL, B.x, B.y, C.x, C.y, e);
+  if (f >= 0) {
+    CGPathAddArcToPoint(m, NULL, C.x, C.y, D.x, D.y, MIN(f, lim));
+  } else {
+    // Hollowed: a quarter circle about C itself, the short way round.
+    CGPathAddLineToPoint(m, NULL, C.x, C.y + dy * f);
+    CGPathAddArc(m, NULL, C.x, C.y, -f, atan2(-dy, 0), atan2(0, -dx), dx * dy > 0);
+  }
+  CGPathAddArcToPoint(m, NULL, D.x, D.y, A.x, A.y, e);
+  CGPathAddArcToPoint(m, NULL, A.x, A.y, B.x, B.y, a);
+  CGPathCloseSubpath(m);
+  return m;
+}
+
+// A tucked window, flush in a corner of the screen (cornerRight,
+// cornerBottom), masked to:
+// - morph (with morphW, morphH, morphA, morphE, morphF): a shape partway
+//   into the corner (cornerMorphPath(); pip-main.js steps it every frame);
+// - or wedge (with wedgeR): the corner itself, the wedge between the
+//   screen's corner and a curve wedgeR round (when Rooibos isn't drawing it);
+// - or whole: the whole window; or none of these: nothing (Rooibos's corner
+//   is the corner).
+// keep leaves the shape as it is. black (0 or 1, over blackSeconds) fades
+// black in over it; fade (fadeSeconds, after fadeDelay) fades the window's
+// page and glass. clear takes it all away.
+static void setCornerShape(napi_env env, napi_value o, NSView* view) {
+  view.wantsLayer = YES;
+  CALayer* layer = view.layer;
+  double fade = number(env, o, "fade", -1);
+  if (fade >= 0) fadeWindow(view, fade, number(env, o, "fadeSeconds", 0), number(env, o, "fadeDelay", 0));
+  CALayer* black = named(layer, kCornerBlack);
+  if (number(env, o, "clear", 0) > 0) {
+    if ([layer.mask.name isEqualToString:kCorner]) layer.mask = nil;
+    [black removeFromSuperlayer];
+    return;
+  }
+  NSRect bounds = view.bounds;
+  CGFloat W = bounds.size.width, H = bounds.size.height;
+  bool right = number(env, o, "cornerRight", 0) > 0, bottom = number(env, o, "cornerBottom", 0) > 0;
+  // Layers here run y up unless the view is flipped; "bottom" is the screen's bottom either way.
+  bool atLayerTop = view.isFlipped ? bottom : !bottom;
+  CGPoint A = CGPointMake(right ? W : 0, atLayerTop ? H : 0);
+  CGFloat dx = right ? -1 : 1, dy = atLayerTop ? -1 : 1;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  CAShapeLayer* mask = [layer.mask.name isEqualToString:kCorner] ? (CAShapeLayer*)layer.mask : nil;
+  if (!mask) {
+    mask = [CAShapeLayer layer];
+    mask.name = kCorner;
+    mask.fillColor = NSColor.blackColor.CGColor;
+    layer.mask = mask;
+  }
+  mask.frame = bounds;
+  mask.contentsScale = view.window.backingScaleFactor ?: 2;
+  if (number(env, o, "keep", 0) <= 0) {
+    CGPathRef path;
+    if (number(env, o, "morph", 0) > 0) {
+      path = cornerMorphPath(A, dx, dy, MAX(number(env, o, "morphW", W), 1), MAX(number(env, o, "morphH", H), 1),
+                             number(env, o, "morphA", 0), number(env, o, "morphE", 0), number(env, o, "morphF", 0));
+    } else if (number(env, o, "wedge", 0) > 0) {
+      CGFloat R = number(env, o, "wedgeR", 27);
+      path = cornerMorphPath(A, dx, dy, R, R, 0, 0, -R);
+    } else if (number(env, o, "whole", 0) > 0) {
+      path = CGPathCreateWithRect(NSRectToCGRect(bounds), NULL);
+    } else {
+      path = CGPathCreateMutable();
+    }
+    mask.path = path;
+    CGPathRelease(path);
+  }
+  double show = number(env, o, "black", -1);
+  if (show >= 0 && !black) {
+    black = [CALayer layer];
+    black.name = kCornerBlack;
+    black.backgroundColor = NSColor.blackColor.CGColor;
+    black.zPosition = 1000;  // over the page and the glass
+    black.opacity = 0;
+    [layer addSublayer:black];
+  }
+  black.frame = bounds;
+  [CATransaction commit];
+  if (show >= 0) fadeLayer(black, show > 0.5 ? 1 : 0, number(env, o, "blackSeconds", 0));
+}
+
+// The preview tells Rooibos which corner it's tucked into (so Rooibos rounds
+// it out under the cursor): glass.announceTuck(display, corner), corner
+// "top-left" … "bottom-right", or "" when it isn't tucked. Said again when
+// Rooibos asks (it starts after the preview, say).
+static NSString* const kMutaTuck = @"com.rowoldtw.muta.tuck";
+static NSString* const kMutaTuckAsk = @"com.rowoldtw.muta.tuck.ask";
+static NSDictionary* lastTuck = nil;
+static id tuckAskObserver = nil;
+
+static void postTuck(void) {
+  [NSDistributedNotificationCenter.defaultCenter postNotificationName:kMutaTuck object:nil
+                                                             userInfo:lastTuck ?: @{ @"corner": @"" }
+                                                   deliverImmediately:YES];
+}
+
+static NSString* const kRooibosTuckDrawn = @"com.rowoldtw.rooibos.tuck.drawn";
+static NSString* tuckDrawnCorner = @"";
+static id tuckDrawnObserver = nil;
+
+// glass.announceTuck(display, corner, { peek }): whether it's rounding out under the cursor.
+static napi_value announceTuck(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double display = 0;
+  char corner[32] = {0};
+  if (argc > 0) napi_get_value_double(env, argv[0], &display);
+  if (argc > 1) napi_get_value_string_utf8(env, argv[1], corner, sizeof corner, NULL);
+  napi_value o = argc > 2 ? argv[2] : NULL;
+  lastTuck = @{
+    @"display": @(display),
+    @"corner": [NSString stringWithUTF8String:corner],
+    @"pid": @(NSProcessInfo.processInfo.processIdentifier),
+    @"peek": @(o ? number(env, o, "peek", 0) > 0 : false),
+  };
+  NSDistributedNotificationCenter* center = NSDistributedNotificationCenter.defaultCenter;
+  if (!tuckAskObserver)
+    tuckAskObserver = [center addObserverForName:kMutaTuckAsk object:nil queue:NSOperationQueue.mainQueue
+                                      usingBlock:^(NSNotification* note) { postTuck(); }];
+  if (!tuckDrawnObserver)
+    tuckDrawnObserver = [center addObserverForName:kRooibosTuckDrawn object:nil queue:NSOperationQueue.mainQueue
+                                        usingBlock:^(NSNotification* note) {
+      id c = note.userInfo[@"corner"];
+      tuckDrawnCorner = [c isKindOfClass:NSString.class] ? c : @"";
+    }];
+  if (corner[0] == 0) tuckDrawnCorner = @"";
+  postTuck();
+  return result(env, true);
+}
+
+// The corner Rooibos says it's drawing the tucked preview in ("" for none: the plugin draws its own).
+static napi_value tuckDrawn(napi_env env, napi_callback_info info) {
+  napi_value r;
+  extern napi_status napi_create_string_utf8(napi_env, const char*, size_t, napi_value*);
+  napi_create_string_utf8(env, tuckDrawnCorner.UTF8String, (size_t)-1, &r);
+  return r;
+}
+
+// Clicks on a window, counted (glass.clicks(handle)): a press and release
+// that barely moved. A tucked preview's corner untucks on one, whatever the
+// page underneath makes of it.
+static NSMutableDictionary<NSNumber*, NSNumber*>* clickCounts = nil;
+static id clickMonitor = nil;
+static NSPoint clickDownAt;
+
+static napi_value clicks(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  NSWindow* window = argc > 0 ? viewFrom(env, argv[0]).window : nil;
+  if (!clickMonitor) {
+    clickCounts = [NSMutableDictionary dictionary];
+    clickMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp
+                                                         handler:^NSEvent*(NSEvent* event) {
+      if (event.type == NSEventTypeLeftMouseDown) clickDownAt = NSEvent.mouseLocation;
+      else if (event.window && hypot(NSEvent.mouseLocation.x - clickDownAt.x, NSEvent.mouseLocation.y - clickDownAt.y) < 5) {
+        NSNumber* key = @(event.window.windowNumber);
+        clickCounts[key] = @(clickCounts[key].intValue + 1);
+      }
+      return event;
+    }];
+  }
+  napi_value r;
+  napi_create_double(env, window ? clickCounts[@(window.windowNumber)].intValue : 0, &r);
+  return r;
+}
+
 // Morphs the blur (or glass) to the hanging shape described by o, over seconds.
 static napi_value shape(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   NSView* view = argc > 0 ? viewFrom(env, argv[0]) : nil;
+  // A tucked corner shapes the whole window, glass or not.
+  if (argc > 1 && view.window && number(env, argv[1], "corner", 0) > 0) {
+    setCornerShape(env, argv[1], view.window.contentView);
+    return result(env, true);
+  }
   NSView* glass = view.window ? existing(view.window.contentView) : nil;
   if (!glass || argc < 2) return result(env, false);
   double seconds = 0;
@@ -438,7 +683,8 @@ static napi_value apply(napi_env env, napi_callback_info info) {
   double radius = o ? number(env, o, "radius", 16) : 16;
   bool wantBlur = o && flag(env, o, "blur", false);
   // Hanging from the top (shoulders), it has no shadow, whose edge would outline it.
-  bool hanging = o && number(env, o, "shoulders", 0) > 0;
+  // Shaped (a tucked window's strip), the same.
+  bool hanging = o && (number(env, o, "shoulders", 0) > 0 || flag(env, o, "shaped", false));
   double alpha = o ? number(env, o, "alpha", 1) : 1;
   NSView* old = existing(root);
   NSView* layerView = nil;
@@ -455,6 +701,7 @@ static napi_value apply(napi_env env, napi_callback_info info) {
   }
   if (layerView) {
     layerView.alphaValue = alpha;
+    layerView.hidden = NO;  // a tucked window's glass may have been hidden
   } else {
     if (wantBlur) {
       NSVisualEffectView* blur = [[NSVisualEffectView alloc] initWithFrame:root.bounds];
@@ -787,6 +1034,12 @@ __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_e
   napi_set_named_property(env, exports, "blackMenuBars", fn);
   napi_create_function(env, "blackMenuBarsChange", 19, blackMenuBarsChange, NULL, &fn);
   napi_set_named_property(env, exports, "blackMenuBarsChange", fn);
+  napi_create_function(env, "announceTuck", 12, announceTuck, NULL, &fn);
+  napi_set_named_property(env, exports, "announceTuck", fn);
+  napi_create_function(env, "tuckDrawn", 9, tuckDrawn, NULL, &fn);
+  napi_set_named_property(env, exports, "tuckDrawn", fn);
+  napi_create_function(env, "clicks", 6, clicks, NULL, &fn);
+  napi_set_named_property(env, exports, "clicks", fn);
   napi_create_function(env, "haptic", 6, haptic, NULL, &fn);
   napi_set_named_property(env, exports, "haptic", fn);
   return exports;
