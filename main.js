@@ -162,6 +162,8 @@ const DEFAULTS = {
   hoverKey: "meta",
   /** A beam runs round the window's edge while a local agent works in this vault (the agents with Muta's hooks in). */
   agentIndicator: true,
+  /** How quickly everything animates: "relaxed", "default", "quick" or "quicker" (PACES). */
+  animationSpeed: "default",
   /** Watching agents edit: the change typed in on the note on show. */
   agentEditView: true,
   /** Agents working anywhere in a project the vault links into (a git repository holding a linked folder) count too. */
@@ -1127,6 +1129,13 @@ function keysOutline(pills, width, height) {
 const windowTheme = (docked, light) => (docked || !light ? "theme-dark" : "theme-light")
 
 /** The keys to hold while hovering a link to preview it (settings.hoverKey). */
+/** Settings → Animation speed: every animation's length is multiplied by its pace. */
+const PACES = { relaxed: 1.4, default: 1.15, quick: 0.95, quicker: 0.8 }
+const PACE_NAMES = { relaxed: "Relaxed", default: "Default", quick: "Quick", quicker: "Quicker" }
+let pace = 1
+/** An animation's length (ms) at the chosen speed. */
+const paced = (ms) => ms * pace
+
 const HOVER_KEYS = { meta: "⌘ Command", alt: "⌥ Option", ctrl: "⌃ Control", shift: "⇧ Shift", none: "None: any hover" }
 
 /**
@@ -1287,6 +1296,7 @@ const within = (p, dir) => p === dir || p.startsWith(dir + "/")
 module.exports = class extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, (await this.loadData()) || (await this.fromFloatingPreview()))
+    pace = PACES[this.settings.animationSpeed] || 1
     // Settings an earlier version kept: following along, and which agents to watch (now, those with hooks in).
     for (const key of ["agentAutoFollow", "agentClaude", "agentCodex", "agentOpencode", "agentAntigravity", "agentCursor"]) delete this.settings[key]
     this.addSettingTab(new MutaSettings(this.app, this))
@@ -2130,7 +2140,7 @@ module.exports = class extends Plugin {
         { opacity, filter },
         { opacity: 0, filter: `blur(${NAME_BLUR}px)` },
       ],
-      { duration: 90, easing: "ease-in", fill: "forwards" }
+      { duration: paced(90), easing: "ease-in", fill: "forwards" }
     )
     out.finished.then(() => {
       change()
@@ -2139,7 +2149,7 @@ module.exports = class extends Plugin {
           { opacity: 0, filter: `blur(${NAME_BLUR}px)` },
           { opacity: 1, filter: "blur(0px)" },
         ],
-        { duration: 220, easing: SWITCH.ease }
+        { duration: paced(220), easing: SWITCH.ease }
       )
       out.cancel()
     }, () => {})
@@ -2178,7 +2188,7 @@ module.exports = class extends Plugin {
       title.style.opacity = ""
       title.style.filter = ""
       title.animate([{ opacity, filter }, { opacity: 1, filter: "blur(0px)" }], {
-        duration: 220,
+        duration: paced(220),
         easing: SWITCH.ease,
       })
     }
@@ -2444,7 +2454,7 @@ module.exports = class extends Plugin {
     if (axis === "x") {
       const t = SWITCH.sideways
       const width = page.getBoundingClientRect().width + t.gap
-      const options = { duration: t.duration, easing: t.ease }
+      const options = { duration: paced(t.duration), easing: t.ease }
       page.animate([{ transform: `translateX(${direction * width}px)` }, { transform: "none" }], {
         ...options,
         fill: "backwards",
@@ -2461,7 +2471,7 @@ module.exports = class extends Plugin {
         { opacity: 0, transform: `translateY(${shift}px)`, filter: `blur(${SWITCH.blur}px)` },
         { opacity: 1, transform: "none", filter: "blur(0px)" },
       ],
-      { duration: SWITCH.in, easing: SWITCH.ease, fill: "backwards" }
+      { duration: paced(SWITCH.in), easing: SWITCH.ease, fill: "backwards" }
     )
     if (old)
       old
@@ -2470,7 +2480,7 @@ module.exports = class extends Plugin {
             { opacity: 1, transform: "none", filter: "blur(0px)" },
             { opacity: 0, transform: `translateY(${-shift}px)`, filter: `blur(${SWITCH.blur}px)` },
           ],
-          { duration: SWITCH.out, easing: SWITCH.ease, fill: "forwards" }
+          { duration: paced(SWITCH.out), easing: SWITCH.ease, fill: "forwards" }
         )
         .finished.then(done, done)
   }
@@ -2525,6 +2535,7 @@ module.exports = class extends Plugin {
       dir,
       glass: this.glassOptions(),
       swipes: this.settings.swipeToMove,
+      pace,
       state: {
         bounds: this.settings.bounds,
         tucked: this.settings.tucked,
@@ -2571,9 +2582,11 @@ module.exports = class extends Plugin {
 
   /** Puts changed settings into effect on an open window. */
   applySettings() {
+    pace = PACES[this.settings.animationSpeed] || 1
     const doc = this.leaf && this.leaf.view.containerEl.ownerDocument
     if (doc && doc !== document) {
       doc.body.style.setProperty("--muta-darkness", String(this.settings.darkness))
+      doc.documentElement.style.setProperty("--muta-pace", String(pace))
       this.keepTheme(doc)
     }
     if (this.isOpen()) {
@@ -2584,6 +2597,7 @@ module.exports = class extends Plugin {
       if (this.pip) {
         this.pip.setGlass(this.glassOptions())
         this.pip.setSwipes(this.settings.swipeToMove)
+        if (this.pip.setPace) this.pip.setPace(pace)
       }
     }
     if (this.settings.agentIndicator) this.agents.start()
@@ -2873,9 +2887,15 @@ module.exports = class extends Plugin {
       return
     doc.body.classList.add("muta-window")
     doc.body.style.setProperty("--muta-darkness", String(this.settings.darkness))
+    doc.documentElement.style.setProperty("--muta-pace", String(pace))
     doc.documentElement.classList.add("muta-root")
     // Obsidian sets the page's theme whenever it likes: docked, it's put back to dark at once.
-    new doc.defaultView.MutationObserver(() => this.keepTheme(doc)).observe(doc.body, { attributes: true, attributeFilter: ["class"] })
+    // And it can take the docked look away with it, which the window puts back (pip-main.js).
+    new doc.defaultView.MutationObserver(() => {
+      this.keepTheme(doc)
+      if (this.settings.notched && this.pip && !doc.body.classList.contains("is-docked")) this.pip.refreshNotch()
+    }).observe(doc.body, { attributes: true, attributeFilter: ["class"] })
+    if (this.settings.notched && this.pip) this.pip.refreshNotch()
     this.keepTheme(doc)
     this.showTucked()
     // Touch-down and lift on the trackpad, from pip-main.js, for whatever needs them.
@@ -2962,7 +2982,7 @@ module.exports = class extends Plugin {
       draw()
       if (!el || !from || reduceMotion() || (quick && Math.abs(from) < 2)) return
       el.animate([{ transform: `translateY(${from}px)`, opacity: fade(from) }, { transform: "none", opacity: 1 }], {
-        duration: 520,
+        duration: paced(520),
         easing: "cubic-bezier(0.32, 0.72, 0, 1)",
       })
     }
@@ -3126,7 +3146,7 @@ module.exports = class extends Plugin {
         `${open.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)}px`
       )
       content.animate(close ? [{ opacity: 1 }, { opacity: 0 }] : [{ opacity: 0 }, { opacity: 1 }], {
-        duration: PROPERTIES_MORPH_MS * 0.7,
+        duration: paced(PROPERTIES_MORPH_MS * 0.7),
         easing: "ease-out",
         fill: "both",
       })
@@ -3136,7 +3156,7 @@ module.exports = class extends Plugin {
         { width: `${from.width}px`, height: `${from.height}px` },
         { width: `${to.width}px`, height: `${to.height}px` },
       ],
-      { duration: PROPERTIES_MORPH_MS, easing: SWITCH.ease }
+      { duration: paced(PROPERTIES_MORPH_MS), easing: SWITCH.ease }
     )
     morph.finished.then(() => {
       panel.classList.remove("is-morphing")
@@ -3374,6 +3394,17 @@ class MutaSettings extends PluginSettingTab {
               .setValue(Math.round(plugin.settings.darkness * 100))
               .setDynamicTooltip()
               .onChange((v) => save("darkness", v / 100))
+          )
+      )
+      .addSetting((s) =>
+        s
+          .setName("Animation speed")
+          .setDesc("How quickly everything moves: the window going into and out of the notch, menus, pages switching. Reduce motion still turns it off.")
+          .addDropdown((d) =>
+            d
+              .addOptions(PACE_NAMES)
+              .setValue(plugin.settings.animationSpeed)
+              .onChange((v) => save("animationSpeed", v))
           )
       )
       .addSetting((s) =>

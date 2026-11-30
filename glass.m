@@ -26,7 +26,8 @@
 //   glass.haptic() → a tap on the trackpad (while a finger is on it)
 // shape()'s tintSolid, black and blackSeconds draw the docked tint under the
 // same mask (see setTint()); springResponse and springBegin morph on the
-// bar's spring instead of the curve.
+// bar's spring instead of the curve; content (0 or 1) and contentSeconds
+// fade the page with it (fadeContent()).
 //   glass.panel(win.getNativeWindowHandle(), { show, x, y, width, height, radius,
 //               fromX, fromY, fromWidth, fromHeight, fromRadius, seconds, x1, y1, x2, y2, material, dark,
 //               glass, clear, tint, circular })
@@ -61,6 +62,7 @@ extern napi_status napi_create_object(napi_env, napi_value*);
 extern napi_status napi_create_double(napi_env, double, napi_value*);
 
 static NSString* const kId = @"muta-glass";
+static NSString* const kPanel = @"muta-panel";
 
 static NSView* viewFrom(napi_env env, napi_value buffer) {
   void* data = NULL;
@@ -193,6 +195,39 @@ static void morphPath(CAShapeLayer* shape, CGPathRef path, double seconds, CAMed
   [CATransaction commit];
 }
 
+// The page (every other view in the window: the web page, the panel behind
+// it) fades with the shape, on the same clock, so nothing of it is left
+// showing past the window's edge as it goes into the notch (in the page, a
+// CSS fade starts a frame or more late).
+// Only the page's own views: not the glass (nor one fading out after a
+// switch) and not the panel, which shows and goes on its own.
+static bool isPage(NSView* v) {
+  if ([v isKindOfClass:NSVisualEffectView.class] || [v.identifier isEqualToString:kPanel]) return false;
+  if (@available(macOS 26.0, *))
+    if ([v isKindOfClass:NSGlassEffectView.class]) return false;
+  return true;
+}
+
+static void fadeContent(NSView* glass, double alpha, double seconds) {
+  for (NSView* v in glass.superview.subviews) {
+    if (!isPage(v)) continue;
+    if (seconds <= 0) {
+      v.alphaValue = alpha;
+      continue;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+      context.duration = seconds;
+      context.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+      v.animator.alphaValue = alpha;
+    }];
+  }
+}
+
+static void showContent(NSView* root) {
+  for (NSView* v in root.subviews)
+    if (isPage(v)) v.alphaValue = 1;
+}
+
 static NSString* const kTint = @"muta-tint";
 static NSString* const kBlack = @"muta-black";
 
@@ -295,6 +330,8 @@ static void setHangingShape(napi_env env, napi_value o, NSView* view, double sec
                                                                                  :number(env, o, "y2", 1)];
   morphPath(mask, path, seconds, curve, spring);
   morphPath(rim, path, seconds, curve, spring);
+  double content = number(env, o, "content", -1);
+  if (content >= 0) fadeContent(view, content, number(env, o, "contentSeconds", 0));
   CGPathRelease(path);
 }
 
@@ -457,6 +494,7 @@ static napi_value apply(napi_env env, napi_callback_info info) {
   window.opaque = NO;
   window.backgroundColor = NSColor.clearColor;
   window.hasShadow = !hanging;
+  if (!hanging) showContent(root);
   [window invalidateShadow];
   return result(env, true);
 }
@@ -467,6 +505,7 @@ static napi_value removeGlass(napi_env env, napi_callback_info info) {
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   NSView* view = argc > 0 ? viewFrom(env, argv[0]) : nil;
   NSView* glass = view.window ? existing(view.window.contentView) : nil;
+  if (view.window) showContent(view.window.contentView);
   [glass removeFromSuperview];
   return result(env, glass != nil);
 }
@@ -523,7 +562,6 @@ static napi_value allowAboveMenuBar(napi_env env, napi_callback_info info) {
   return result(env, true);
 }
 
-static NSString* const kPanel = @"muta-panel";
 // Bumped by every panel() call, so a panel going away isn't taken away after it's been asked back.
 static int panelGeneration = 0;
 

@@ -168,8 +168,8 @@ html.muta-root body.muta-window .mod-root .metadata-container .metadata-content 
   background: transparent !important;
   border: 0 !important;
   transition:
-    height 220ms var(--pip-ease),
-    opacity 160ms ease-out;
+    height calc(220ms * var(--muta-pace, 1)) var(--pip-ease),
+    opacity calc(160ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window.is-near-top .view-header,
 .muta-window.is-dragging .view-header {
@@ -204,9 +204,9 @@ html.muta-root body.muta-window .mod-root .metadata-container .metadata-content 
   background: var(--muta-panel) !important;
   box-shadow: inset 0 0 0 1px rgb(var(--muta-ink) / 0.07);
   transition:
-    top 220ms var(--pip-ease),
-    right 260ms var(--pip-ease),
-    bottom 260ms var(--pip-ease);
+    top calc(220ms * var(--muta-pace, 1)) var(--pip-ease),
+    right calc(260ms * var(--muta-pace, 1)) var(--pip-ease),
+    bottom calc(260ms * var(--muta-pace, 1)) var(--pip-ease);
 }
 /* The page keeps its width as the right edge grows over it, so its text never rewraps. */
 .muta-window .view-content > .markdown-reading-view,
@@ -280,6 +280,12 @@ html.muta-root body.muta-window .mod-root .metadata-container .metadata-content 
 }
 
 /*
+ * Every animation's length is multiplied by --muta-pace (Settings →
+ * Animation speed, set on the page's root by main.js); loops and the
+ * agent's status flash keep their own time.
+ */
+
+/*
  * Docked at the notch (pip-main.js), the window hangs from the top of the
  * screen shaped like the notch: square along the screen's edge, curving out
  * into it with concave shoulders, rounded at the bottom. The window starts
@@ -325,9 +331,9 @@ html.muta-root:has(> body.is-docked)::before {
   clip-path: var(--muta-shape-out);
   /* Coming out: quick, settling softly (pip-main.js's EXPAND_MS). */
   transition:
-    clip-path 340ms cubic-bezier(0.2, 0.9, 0.1, 1),
-    background-color 220ms ease-out,
-    opacity 320ms ease-out;
+    clip-path calc(340ms * var(--muta-pace, 1)) cubic-bezier(0.2, 0.9, 0.1, 1),
+    background-color calc(220ms * var(--muta-pace, 1)) ease-out,
+    opacity calc(320ms * var(--muta-pace, 1)) ease-out;
 }
 /* glass.node draws the tint itself, under the blur's own mask, so they move as one. */
 html.muta-root:has(> body.is-docked.has-native-tint)::before {
@@ -344,16 +350,16 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   clip-path: var(--muta-shape-in);
   /* Going in: quick off the mark, settling into the notch (pip-main.js's SHRINK_MS and IN_CURVE). */
   transition:
-    clip-path 300ms cubic-bezier(0.25, 0.75, 0.3, 1),
-    background-color 120ms ease-out;
+    clip-path calc(360ms * var(--muta-pace, 1)) cubic-bezier(0.25, 0.75, 0.3, 1),
+    background-color calc(120ms * var(--muta-pace, 1)) ease-out;
 }
 :where(.muta-window.is-docked) > * {
-  transition: opacity 180ms ease-out 120ms;
+  transition: opacity calc(180ms * var(--muta-pace, 1)) ease-out calc(120ms * var(--muta-pace, 1));
 }
 .muta-window.is-docked.is-notched > * {
   opacity: 0 !important;
   pointer-events: none !important;
-  transition: opacity 90ms ease-in;
+  transition: opacity calc(90ms * var(--muta-pace, 1)) ease-in;
 }
 /* The window's width less the shoulders, where the page's width comes from the window's. */
 .muta-window.is-docked .view-content > .markdown-reading-view,
@@ -421,8 +427,8 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   background: transparent !important;
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.09) !important;
   transition:
-    color 140ms ease-out,
-    box-shadow 140ms ease-out;
+    color calc(140ms * var(--muta-pace, 1)) ease-out,
+    box-shadow calc(140ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window.is-docked .view-header .clickable-icon:hover {
   color: #fff !important;
@@ -484,7 +490,7 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.09);
   pointer-events: none;
-  transition: box-shadow 140ms ease-out;
+  transition: box-shadow calc(140ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window.is-docked .view-header:has(.view-actions > .view-action:not(.muta-close):hover, .muta-more:hover) .muta-menu::before {
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18);
@@ -494,7 +500,7 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   gap: 0;
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.09);
-  transition: box-shadow 140ms ease-out;
+  transition: box-shadow calc(140ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window.is-docked .view-header-nav-buttons:hover {
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18);
@@ -520,8 +526,8 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   background: rgb(0 0 0 / 0.22) !important;
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.09) !important;
   transition:
-    background-color 140ms ease-out,
-    box-shadow 140ms ease-out;
+    background-color calc(140ms * var(--muta-pace, 1)) ease-out,
+    box-shadow calc(140ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window.is-docked :is(.muta-switcher-step, .muta-switcher-title):hover,
 .muta-window.is-docked.is-switcher-open .muta-switcher-title {
@@ -570,12 +576,12 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   pointer-events: none;
   font-size: 12px;
   transition:
-    height 240ms var(--pip-ease),
-    width 240ms var(--pip-ease),
-    top 220ms var(--pip-ease),
-    bottom 240ms var(--pip-ease),
-    right 240ms var(--pip-ease),
-    opacity 160ms ease-out;
+    height calc(240ms * var(--muta-pace, 1)) var(--pip-ease),
+    width calc(240ms * var(--muta-pace, 1)) var(--pip-ease),
+    top calc(220ms * var(--muta-pace, 1)) var(--pip-ease),
+    bottom calc(240ms * var(--muta-pace, 1)) var(--pip-ease),
+    right calc(240ms * var(--muta-pace, 1)) var(--pip-ease),
+    opacity calc(160ms * var(--muta-pace, 1)) ease-out;
 }
 .muta-window:is(.is-near-bottom, .is-switcher-open, .is-menu-closing) .muta-switcher,
 .muta-window.has-scroll:is(.is-near-right, .is-rail-open, .is-scrolling) .muta-rail {
@@ -721,8 +727,8 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   text-overflow: ellipsis;
   pointer-events: auto;
   transition:
-    opacity 140ms ease-out,
-    translate 220ms var(--pip-ease);
+    opacity calc(140ms * var(--muta-pace, 1)) ease-out,
+    translate calc(220ms * var(--muta-pace, 1)) var(--pip-ease);
 }
 .muta-rail-label:hover {
   color: var(--text-normal);
@@ -790,17 +796,17 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
   --muta-beam-from: calc(var(--muta-beam-angle) + var(--muta-beam-offset));
   pointer-events: none;
   transition:
-    --muta-beam-offset 700ms cubic-bezier(0.32, 0.72, 0, 1),
-    --muta-beam-span 700ms cubic-bezier(0.32, 0.72, 0, 1);
+    --muta-beam-offset calc(700ms * var(--muta-pace, 1)) cubic-bezier(0.32, 0.72, 0, 1),
+    --muta-beam-span calc(700ms * var(--muta-pace, 1)) cubic-bezier(0.32, 0.72, 0, 1);
   /* All the beams keep step: main.js starts each at the same point of the turn. */
   animation:
     muta-beam-turn 2.6s linear infinite,
-    muta-beam-in 600ms ease both;
+    muta-beam-in calc(600ms * var(--muta-pace, 1)) ease both;
 }
 :is(.muta-agent-glow, .muta-agent-rim).is-leaving {
   animation:
     muta-beam-turn 2.6s linear infinite,
-    muta-beam-out 500ms ease forwards;
+    muta-beam-out calc(500ms * var(--muta-pace, 1)) ease forwards;
 }
 /*
  * Waiting on you (an agent asking to be allowed something): its beam keeps
@@ -811,7 +817,7 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
 :is(.muta-agent-glow, .muta-agent-rim).is-waiting:not(.is-leaving) {
   animation:
     muta-beam-turn 2.6s linear infinite,
-    muta-beam-in 600ms ease both,
+    muta-beam-in calc(600ms * var(--muta-pace, 1)) ease both,
     muta-beam-wait 1.4s ease-in-out infinite;
 }
 :is(.muta-agent-glow, .muta-agent-rim)[data-agent="claude"] {
@@ -1148,7 +1154,7 @@ html.muta-root:has(> body.is-docked.is-notched)::before {
 .muta-agent-bloom,
 .muta-agent-rim::before,
 .muta-agent-rim::after {
-  transition: opacity 300ms ease;
+  transition: opacity calc(300ms * var(--muta-pace, 1)) ease;
 }
 .muta-window.is-flashing .muta-agent-glow::after,
 .muta-window.is-flashing .muta-agent-haze,
@@ -1172,8 +1178,8 @@ html.muta-root:has(> body.is-docked)::after {
   clip-path: var(--muta-shape-in);
   opacity: 0;
   transition:
-    clip-path 260ms cubic-bezier(0.5, 0, 0.7, 0.4),
-    opacity 400ms ease;
+    clip-path calc(360ms * var(--muta-pace, 1)) cubic-bezier(0.25, 0.75, 0.3, 1),
+    opacity calc(400ms * var(--muta-pace, 1)) ease;
 }
 html.muta-root:has(> body.is-docked[data-muta-flash="failed"])::after {
   background: rgb(255 69 58);
@@ -1182,8 +1188,8 @@ html.muta-root:has(> body.is-docked.is-notched.is-flashing)::after {
   clip-path: var(--muta-shape-ring);
   opacity: 1;
   transition:
-    clip-path 340ms cubic-bezier(0.2, 0.9, 0.1, 1),
-    opacity 160ms ease-out;
+    clip-path calc(340ms * var(--muta-pace, 1)) cubic-bezier(0.2, 0.9, 0.1, 1),
+    opacity calc(160ms * var(--muta-pace, 1)) ease-out;
 }
 /*
  * Watching agents edit (main.js's onAgentEdit()): what an agent is about to
@@ -1202,8 +1208,8 @@ html.muta-root:has(> body.is-docked.is-notched.is-flashing)::after {
   text-decoration: line-through color-mix(in srgb, var(--muta-edit-color) 70%, transparent);
   opacity: 0.75;
   transition:
-    background-color 200ms ease-out,
-    opacity 200ms ease-out;
+    background-color calc(200ms * var(--muta-pace, 1)) ease-out,
+    opacity calc(200ms * var(--muta-pace, 1)) ease-out;
 }
 /* What an edit replaced, when the page had the change before Muta heard of it: shown struck through, then gone. */
 .muta-window .muta-edit-ghost {
@@ -1213,8 +1219,8 @@ html.muta-root:has(> body.is-docked.is-notched.is-flashing)::after {
   background: color-mix(in srgb, var(--muta-edit-color) 16%, transparent);
   text-decoration: line-through;
   animation:
-    muta-type-in 160ms ease-out both,
-    muta-ghost-out 300ms ease-in forwards;
+    muta-type-in calc(160ms * var(--muta-pace, 1)) ease-out both,
+    muta-ghost-out calc(300ms * var(--muta-pace, 1)) ease-in forwards;
 }
 @keyframes muta-ghost-out {
   to {
@@ -1222,7 +1228,7 @@ html.muta-root:has(> body.is-docked.is-notched.is-flashing)::after {
   }
 }
 .muta-window .muta-typed {
-  animation: muta-type-in 160ms ease-out both;
+  animation: muta-type-in calc(160ms * var(--muta-pace, 1)) ease-out both;
 }
 @keyframes muta-type-in {
   from {
@@ -1249,7 +1255,7 @@ html.muta-root:has(> body.is-docked.is-notched.is-flashing)::after {
 .muta-window .muta-caret.is-leaving {
   animation: none;
   opacity: 0;
-  transition: opacity 300ms ease-out;
+  transition: opacity calc(300ms * var(--muta-pace, 1)) ease-out;
 }
 @keyframes muta-caret-blink {
   50% {

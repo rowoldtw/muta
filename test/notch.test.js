@@ -25,7 +25,18 @@ test("under a black menu bar the shoulders start at the bar's bottom edge", () =
   expect(plain.startsWith(`M 0 ${LIFT} L 440 ${LIFT} L 440 ${LIFT} C`)).toBe(true)
 })
 
-test("in, under a black menu bar, it's just the notch's own rectangle", () => {
+test("in, under a black menu bar, it's the notch with round bottom corners, all inside the bar", () => {
   const { into } = notchShapes(at, notch, notch.height)
-  expect(into).toMatchObject({ left: 150, right: 350, bottom: LIFT + notch.height, shoulder: 0, radius: 0 })
+  expect(into).toMatchObject({ left: 150, right: 350, bottom: LIFT + notch.height, shoulder: 0 })
+  expect(into.radius).toBeGreaterThan(0)
+  // The corners fit between where the sides start and the bar's edge.
+  expect(LIFT + into.drop + into.shoulder + into.radius).toBeLessThanOrEqual(into.bottom)
+})
+
+test("going in under a black menu bar, the corners never cross over", () => {
+  const { out, into } = notchShapes(at, notch, notch.height)
+  for (let t = 0; t <= 1; t += 0.05) {
+    const mix = (k) => out[k] + (into[k] - out[k]) * t
+    expect(mix("bottom") - (LIFT + mix("drop"))).toBeGreaterThanOrEqual(mix("shoulder") + mix("radius") - 1e-9)
+  }
 })

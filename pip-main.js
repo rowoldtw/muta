@@ -36,8 +36,8 @@ const MENU = {
   height: 280,
   radius: 12,
   screenMargin: 8,
-  open: { ms: 380, curve: [0.32, 0.72, 0, 1] },
-  close: { ms: 240, curve: [0.4, 0, 0.2, 1] },
+  open: { ms: 300, curve: [0.32, 0.72, 0, 1] },
+  close: { ms: 200, curve: [0.4, 0, 0.2, 1] },
   /** After the cursor leaves the menu, how long before it closes. */
   leaveMs: 250,
 }
@@ -150,16 +150,18 @@ const LEAVE_MS = 100
 /** Coming out of the notch takes this long, along this curve, and going in this long, along this one (styles.css). */
 const EXPAND_MS = 340
 const OUT_CURVE = [0.2, 0.9, 0.1, 1]
-const SHRINK_MS = 300
+const SHRINK_MS = 360
 // Quick off the mark and settling into the notch, like a critically damped spring (Muta's notch closed on one).
 const IN_CURVE = [0.25, 0.75, 0.3, 1]
-/** The docked tint's black fades out as it comes out of the notch, and back in going in (s). */
-const BLACK_OUT_S = 0.22
-const BLACK_IN_S = 0.12
+/** The docked tint's black fades out as it comes out of the notch, and back in going in (ms). */
+const BLACK_OUT_MS = 220
+const BLACK_IN_MS = 120
+/** Going in, the page fades out this quickly, ahead of the shape (ms). */
+const CONTENT_OUT_MS = 70
 /** The docked tint is solid black this far past the notch (px). */
 const TINT_SOLID_PAST = 6
-/** The glass fades in or out over this (s). */
-const GLASS_FADE_S = 0.12
+/** The glass fades in or out over this (ms). */
+const GLASS_FADE_MS = 120
 /** How often a docked window checks where the cursor is (ms). */
 const NOTCH_POLL_MS = 50
 /**
@@ -276,16 +278,18 @@ function hangingPath({ left, right, bottom, shoulder: s, radius: b, drop = 0 }) 
 /**
  * The docked window's shapes, in its own coordinates (at: its bounds, rect:
  * the notch's), hanging drop px lower under a black menu bar. Out: the
- * window less its shoulders. In: the notch; under a black bar, just the
- * notch's own rectangle, square, so it's all hidden in the bar.
+ * window less its shoulders. In: the notch; under a black bar, the notch
+ * with its rounded bottom corners and no shoulders, ending at the bar's
+ * edge, so it's all hidden in the bar and its corners stay round all the
+ * way in.
  */
 function notchShapes(at, rect, drop = 0) {
   const left = rect.x - at.x
-  const shape = (l, r, bottom, s, b) => ({ left: l, right: r, bottom, shoulder: s, radius: b, lift: LIFT, drop })
+  const shape = (l, r, bottom, s, b, d = drop) => ({ left: l, right: r, bottom, shoulder: s, radius: b, lift: LIFT, drop: d })
   return {
     out: shape(SHOULDER, at.width - SHOULDER, at.height, SHOULDER, SHOULDER + 2),
     into: drop
-      ? shape(left, left + rect.width, LIFT + rect.height, 0, 0)
+      ? shape(left, left + rect.width, LIFT + rect.height, 0, NOTCH_RADIUS, Math.max(0, drop - NOTCH_RADIUS))
       : shape(left, left + rect.width, LIFT + rect.height, NOTCH_SHOULDER, NOTCH_RADIUS),
   }
 }
@@ -321,7 +325,9 @@ class Pip {
    * state: { bounds, tucked, notched } where it was left.
    * onSettle({ bounds, tucked, notched }): where it was put, to keep.
    */
-  constructor({ windowId, dir, glass, swipes, state, onSettle }) {
+  constructor({ windowId, dir, glass, swipes, state, onSettle, pace = 1 }) {
+    /** Every animation's length is multiplied by this (Settings → Animation speed). */
+    this.pace = pace
     this.window = BrowserWindow.fromId(windowId)
     this.dir = dir
     this.native = loadGlass(dir)
@@ -357,7 +363,8 @@ class Pip {
         this.state.bounds = this.dockedBounds(this.bounds(), rect)
         this.raise()
         this.window.setBounds(this.state.bounds)
-        this.dock(PEEK_MS)
+        // In the notch: the hover that opened it brings it out (main.js, peek()).
+        this.dock(0, true)
       } else {
         // No notch on this screen now (lid closed, displays rearranged): an
         // ordinary window at the top middle instead.
@@ -517,7 +524,7 @@ class Pip {
 
   stepSpring(dtMs) {
     const s = this.spring
-    const omega = (2 * Math.PI) / SPRING_RESPONSE
+    const omega = (2 * Math.PI) / (SPRING_RESPONSE * this.pace)
     let dt = Math.min(dtMs / 1000, 0.05)
     while (dt > 0) {
       const h = Math.min(dt, 1 / 480)
@@ -579,7 +586,7 @@ class Pip {
    * Docks the window at the notch: out while the cursor is on it or on the
    * notch, or for peekMs, and otherwise morphed into the notch.
    */
-  dock(peekMs) {
+  dock(peekMs, startIn = false) {
     if (!this.alive() || !this.state.notched) return
     const rect = this.notchRect(this.state.bounds)
     if (!rect) return this.undock()
@@ -588,15 +595,26 @@ class Pip {
     const now = Date.now()
     this.notch = {
       rect,
-      open: true,
+      open: !startIn,
       until: now + peekMs,
       over: now,
       timer: null,
       poll: setInterval(() => this.pollNotch(), NOTCH_POLL_MS),
     }
     this.applyGlass()
+    if (startIn) this.window.setIgnoreMouseEvents(true)
     this.shapeNotch(this.blackMenuBar())
     this.pollNotch()
+  }
+
+  /**
+   * Puts the docked look back on the page: Obsidian sets the page's classes
+   * as it builds it (after the window docked), and that takes ours away.
+   */
+  refreshNotch() {
+    const n = this.notch
+    if (!n || !this.alive()) return
+    this.shapeNotch(n.blend)
   }
 
   /**
@@ -616,7 +634,10 @@ class Pip {
     const drop = blend ? rect.height : 0
     Object.assign(n, notchShapes(at, rect, drop))
     // The bar sliding: on its spring, from when it started, so the two move as one.
-    this.shapeGlass(n.open ? n.out : n.into, 0, OUT_CURVE, spring && !reduceMotion() ? spring : {})
+    this.shapeGlass(n.open ? n.out : n.into, 0, OUT_CURVE, {
+      content: n.open ? 1 : 0,
+      ...(spring && !reduceMotion() ? spring : {}),
+    })
     const out = hangingPath(n.out)
     const into = hangingPath(n.into)
     // Just round the notch: an agent finishing lights it while the window's in (styles.css).
@@ -632,7 +653,8 @@ class Pip {
       // glass.node draws the tint under the blur's own mask (styles.css then draws none).
       b.classList.toggle("has-native-tint", ${this.nativeTint()})
       // Dark in either theme (main.js keeps it so while docked).
-      b.classList.add("is-docked")`)
+      b.classList.add("is-docked")
+      b.classList.toggle("is-notched", ${!n.open})`)
   }
 
   /** Whether glass.node draws the docked tint itself (an older one leaves it to styles.css). */
@@ -706,20 +728,25 @@ class Pip {
       // Grows out of the notch, blurred from the start: the blur grows with
       // the shape (styles.css's timing), black turning to the Siri tint.
       this.window.setIgnoreMouseEvents(false)
-      this.shapeGlass(n.out, still ? 0 : EXPAND_MS / 1000, OUT_CURVE, { blackSeconds: still ? 0 : BLACK_OUT_S })
-      this.fadeGlass(1, still ? 0 : GLASS_FADE_S)
+      this.shapeGlass(n.out, still ? 0 : this.secs(EXPAND_MS), OUT_CURVE, { blackSeconds: still ? 0 : this.secs(BLACK_OUT_MS), content: 1 })
+      this.fadeGlass(1, still ? 0 : this.secs(GLASS_FADE_MS))
       this.renderNotch(`b.classList.remove("is-notched")`)
     } else {
       // Shrinks into the notch, the blur with it, turning black; the blur
       // goes once it's in.
       this.window.setIgnoreMouseEvents(true)
-      this.shapeGlass(n.into, still ? 0 : SHRINK_MS / 1000, IN_CURVE, { blackSeconds: still ? 0 : BLACK_IN_S })
+      // The page fades out natively, with the shape, so none of it is left past its edge.
+      this.shapeGlass(n.into, still ? 0 : this.secs(SHRINK_MS), IN_CURVE, {
+        blackSeconds: still ? 0 : this.secs(BLACK_IN_MS),
+        content: 0,
+        contentSeconds: still ? 0 : this.secs(CONTENT_OUT_MS),
+      })
       // The blur goes once it's in, unless glass.node draws the tint: then the
       // black notch is drawn there too, and stays.
       if (!this.nativeTint())
         n.timer = setTimeout(() => {
           if (this.notch === n && !n.open) this.fadeGlass(0, 0)
-        }, still ? 0 : SHRINK_MS)
+        }, still ? 0 : SHRINK_MS * this.pace)
       // It gets no mouseleave once it lets clicks through, so its bars close here.
       this.closeMenu(true)
       this.renderNotch(`b.classList.add("is-notched")
@@ -839,7 +866,7 @@ class Pip {
       this.window.webContents.getZoomFactor() || 1,
       screen.getDisplayMatching(b).workArea
     )
-    const ms = data.reduceMotion ? 0 : MENU.open.ms
+    const ms = data.reduceMotion ? 0 : MENU.open.ms * this.pace
     this.menuOpen = { from, dark: data.dark }
     win.setIgnoreMouseEvents(false)
     win.setBounds({ x, y, width, height })
@@ -865,7 +892,7 @@ class Pip {
       return
     }
     this.menuOpen = null
-    const ms = now || reduceMotion() ? 0 : MENU.close.ms
+    const ms = now || reduceMotion() ? 0 : MENU.close.ms * this.pace
     win.setIgnoreMouseEvents(true)
     this.menuPanel(false, null, open.from, ms, MENU.close.curve, open.dark)
     win.webContents.executeJavaScript(`mutaMenu.shrink(${ms}, ${JSON.stringify(MENU.close.curve)})`).catch(() => {})
@@ -1060,6 +1087,16 @@ class Pip {
   }
 
   /** Swipes move the window while the trackpad helper runs. */
+  /** Settings → Animation speed: every animation's length is multiplied by pace. */
+  setPace(pace) {
+    this.pace = pace || 1
+  }
+
+  /** An animation's length in seconds, at the window's pace. */
+  secs(ms) {
+    return (ms * this.pace) / 1000
+  }
+
   setSwipes(on) {
     if (on && !this.helper) this.startHelper(path.join(this.dir, "pip-helper"))
     if (!on && this.helper) {
