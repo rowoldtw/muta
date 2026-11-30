@@ -46,7 +46,7 @@ An Obsidian plugin for macOS, plain JavaScript with no build step, plus two nati
 
 Every feature has one file in `features/`. That file is its roadmap entry and its documentation. [ROADMAP.md](ROADMAP.md) is generated from them: read it first, then open the files you need.
 
-- **Phases:** `features/Phase N/Phase N.md` is the phase's outline: its `name` (frontmatter), goal, then each area as a callout (`> [!area] Name`, its lines starting `> `) holding `> - [[Feature]]` links in order. Nesting a link under another makes it a sub-feature. The outline is the only place hierarchy and order live.
+- **Phases:** `features/Phase N/Phase N.md` is the phase's outline: its `name` (frontmatter), then each area as a callout (`> [!area] Name`, its lines starting `> `) holding `> - [[Feature]]` links in order. Nesting a link under another makes it a sub-feature. The outline is the only place hierarchy and order live.
 - **Features:** `features/Phase N/<Feature>.md`. The filename is the title: short, sentence case, unique; none of `\ / : # ^ | [ ] ? * " < >`. Copy `features/_templates/Feature.md`:
   - Frontmatter, in this order, leaving out empty ones: `status` (`idea`, `planned`, `in-progress`, `done`); `priority` (`high`, `medium`, `low`; empty once done); `native` (`true` when it needs `pip-helper` or `glass.node`, else `false`; always there); `area`, `parent`, `subfeatures` (written by `bun run roadmap` from the outline; don't edit them).
   - First line: one plain sentence on what it does for the user, at most 140 characters.

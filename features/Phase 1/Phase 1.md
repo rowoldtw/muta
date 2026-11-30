@@ -2,8 +2,6 @@
 name: The floating window
 ---
 
-Hovering a link shows its page in a small window that floats over every app, and moves like picture in picture. Shipped in 0.1.0, the first release as Muta (Floating Preview 1.1.0 before it). It also holds what were Phases 2 and 3: making it feel native (borderless chrome, haptics, a tuck that holds up everywhere), working in any vault and theme, the notch, and agents (experimental). A prototype of tuck haptics and the magnet tuck (taken back out) is on the `backup-dev` branch. Lines marked *Proposed* come from the Notion list and don't have files yet.
-
 > [!area] Window
 >
 > - [[Floating window]]

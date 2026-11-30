@@ -4,7 +4,7 @@
  *   bun run roadmap           regenerate ROADMAP.md
  *   bun run roadmap --check   fail if features/ is invalid or ROADMAP.md is stale (CI)
  *
- * features/Phase N/Phase N.md is the phase's outline: its goal, then each area
+ * features/Phase N/Phase N.md is the phase's outline: each area
  * as a callout ("> [!area] Name") holding a list of [[Feature]] links, nested
  * for sub-features. Each
  * feature is one file beside it (features/Phase N/<Feature>.md): frontmatter,
