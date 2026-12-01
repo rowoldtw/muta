@@ -23,7 +23,7 @@ name: The floating window
 > [!area] Moving it
 >
 > - [[Snap to spots]]
-> - [[Tuck to the side]]
+> - [[Tuck into a corner]]
 > - [[Screen limits]]
 > - [[Pinch to resize]]
 > - [[Swipes stop at the screen edge]]
@@ -33,7 +33,7 @@ name: The floating window
 >
 > - [[Tuck haptics]]
 > - [[Magnet tuck]]
-> - [[Handle slides along its side]]
+> - [[Pull out of the corner]]
 > - [[Tucked window stays put across Spaces]]
 
 > [!area] Pages

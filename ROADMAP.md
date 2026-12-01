@@ -27,7 +27,7 @@ Phases are rough order, not releases. Each feature's file in [features/](feature
 > [!area] Moving it
 >
 > - [x] [Snap to spots](features/Phase%201/Snap%20to%20spots.md): Throw the window and it springs to the nearest of five spots: the corners and the top middle.
-> - [x] [Tuck to the side](features/Phase%201/Tuck%20to%20the%20side.md): Throw the window past the left or right edge to tuck it behind a thin handle; click the handle or pull it away to bring it back.
+> - [x] [Tuck into a corner](features/Phase%201/Tuck%20into%20a%20corner.md): Throw the window past the left or right edge and it morphs into the nearer corner of the screen, becoming that corner.
 > - [x] [Screen limits](features/Phase%201/Screen%20limits.md): The window stops at the menu bar, rubber-bands past the bottom of the screen, and remembers where you left it.
 > - [ ] [Pinch to resize](features/Phase%201/Pinch%20to%20resize.md): Pinch on the window to resize it like macOS picture in picture, keeping its shape and docked corner.
 > - [x] [Swipes stop at the screen edge](features/Phase%201/Swipes%20stop%20at%20the%20screen%20edge.md): Swiping the window to a screen's edge stops it there instead of losing it.
@@ -35,10 +35,10 @@ Phases are rough order, not releases. Each feature's file in [features/](feature
 
 > [!area] Tucking
 >
-> - [ ] [Tuck haptics](features/Phase%201/Tuck%20haptics.md): A tap on the trackpad as a tucking window lands at the side.
-> - [ ] [Magnet tuck](features/Phase%201/Magnet%20tuck.md): Pushed a quarter of the way past a side while held, a magnet pulls the window into its tucked place.
-> - [x] [Handle slides along its side](features/Phase%201/Handle%20slides%20along%20its%20side.md): Drag or swipe a tucked handle up and down its side; pull it 40px away to bring the window out.
-> - [x] [Tucked window stays put across Spaces](features/Phase%201/Tucked%20window%20stays%20put%20across%20Spaces.md): A tucked window morphs into a corner of the screen and becomes it; the corner rounds out under the cursor.
+> - [ ] [Tuck haptics](features/Phase%201/Tuck%20haptics.md): A tap on the trackpad as a tucking window lands in its corner.
+> - [ ] [Magnet tuck](features/Phase%201/Magnet%20tuck.md): Pushed a quarter of the way past a side while held, a magnet pulls the window into its corner.
+> - [x] [Pull out of the corner](features/Phase%201/Pull%20out%20of%20the%20corner.md): Pull or swipe a tucked corner away, any way, to bring the window back out; a pull carries on as a drag.
+> - [x] [Tucked window stays put across Spaces](features/Phase%201/Tucked%20window%20stays%20put%20across%20Spaces.md): A tucked window sits all on screen in its corner, so switching Spaces never pulls it back into view.
 
 > [!area] Pages
 >
